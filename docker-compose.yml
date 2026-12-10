@@ -79,6 +79,8 @@ services:
       # Untrusted-output boundary: on by default (empty = on); ARTEX_UNTRUSTED_BOUNDARY=0 in .env
       # disables it. Cost: about 154 bytes per tool result plus one system note.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
+      # Empty-reply nudge: on by default (empty = on); set 0 to disable.
+      ARTEX_EMPTY_REPLY_NUDGE: ${ARTEX_EMPTY_REPLY_NUDGE:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
