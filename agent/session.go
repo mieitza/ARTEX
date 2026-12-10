@@ -26,6 +26,9 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 	if SandboxRequired() || !hasShellTool(opts.Tools) {
 		opts.DisableBackgroundTasks = true
 	}
+	if opts.MaxTurns != 1 { // a one-turn session has no turn to spend on a nudge
+		opts.Hooks = withEmptyReplyNudge(opts.Hooks)
+	}
 	return agentcore.NewSession(opts)
 }
 
