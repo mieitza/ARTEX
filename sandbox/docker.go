@@ -432,6 +432,17 @@ var (
 )
 
 func (b *DockerBackend) createContainer(ctx context.Context, name string, spec map[string]any) (string, error) {
+	// Dev opt-out for rootless Docker without the cpu cgroup controller
+	// delegated to the user slice: the Docker API then rejects NanoCpus with
+	// "your kernel does not support CPU CFS scheduler or the cgroup is not
+	// mounted". ARTEX_SANDBOX_NO_CPU_LIMIT=1 drops the per-container CPU cap so
+	// the sandbox still starts (memory and pids limits are kept — cgroup v2
+	// delegates those to rootless by default). Leave it unset in production.
+	if os.Getenv("ARTEX_SANDBOX_NO_CPU_LIMIT") == "1" {
+		if hc, ok := spec["HostConfig"].(map[string]any); ok {
+			delete(hc, "NanoCpus")
+		}
+	}
 	resp, err := b.dockerDo(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(name), spec)
 	if err != nil {
 		return "", err
