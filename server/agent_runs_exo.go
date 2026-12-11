@@ -28,7 +28,11 @@ import (
 // exo binary, which reaches the intent's tools over /mcp/runs/{id}.
 
 // exoDisallowedTools are exo's own tools that ARTEX's (served over MCP) replace.
-const exoDisallowedTools = "Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch"
+// Every name the worker tool set reuses must be here: with tool_prefix off, an
+// MCP tool whose name equals one exo still offers fails the server at startup,
+// leaving the run with no ARTEX tools. "sleep" joined the list when the worker
+// set grew past the pilot subset to the full set (it serves ARTEX's sleep).
+const exoDisallowedTools = "Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep"
 
 // exoAllowedTools lets the run's own tools through --permission-mode dont-ask:
 // exo's rules name an MCP tool by its prefixed name even when tool_prefix is

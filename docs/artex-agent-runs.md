@@ -1,6 +1,7 @@
 # ARTEX agent runs: contract between ARTEX and exo
 
-Status: Phase 0 of the plan "ARTEX tools in exo" (approved 2026-12-11).
+Status: Phase 4 of the plan "ARTEX tools in exo" (approved 2026-12-11): the worker
+role serves the full worker tool set (the Phase 3 pilot served the 15-tool subset below).
 Both repos keep an identical copy of this file. Change both together.
 
 ## Decisions (Misha, 2026-12-11)
@@ -79,11 +80,24 @@ Methods:
 `OutputDir` = the task spill dir, `Env` = proxy env + `ARTEX_EXEC_TASK`, deadline = min(run expiry, task
 deadline), `ToolUseID` = the JSON-RPC id.
 
-## Pilot tool set (worker role)
+## Worker tool set (worker role)
 
-`get_intent_context`, `task_brief`, `network_access`, `Bash` (ARTEX's sandboxed shell), `Read`, `Grep`,
-`Glob`, `Write` (confined file tools), `ingest_scan_output`, `insert_assets`, `list_assets`, `record_fact`,
-`list_findings`, `report_finding`, `knowledge_lookup`.
+The worker role serves the **full worker tool set** — the same tools a Go worker runs
+(`Worker.workerBaseTools`): the built-in worker tools (asset, finding, fact, coverage,
+credential, scanner/bbot ingest, worker-trace, node-detail, knowledge and lease tools —
+the coverage tools only when coverage is on, the `ghidra_*` tools only when the sidecar is
+configured), the host extra tools (traffic/oast), and the SDK default tools **except
+`MultiEdit`, `Glob` and `Grep`** (precise edits use `Edit`, search goes through `Bash`).
+`tools/list` returns them in that build order. The Go worker and this endpoint build their
+tools from the same list, so the two stay at parity (asserted by a test). The planner and
+main-agent tool sets are a later step.
+
+The Phase 3 pilot (2026-12) served only a 15-tool subset: `get_intent_context`, `task_brief`,
+`network_access`, `Bash` (ARTEX's sandboxed shell), `Read`, `Grep`, `Glob`, `Write` (confined
+file tools), `ingest_scan_output`, `insert_assets`, `list_assets`, `record_fact`,
+`list_findings`, `report_finding`, `knowledge_lookup`. Every tool — pilot or full set — is
+served under the same rules (hooks, target gate, argv rules, provenance, untrusted-output
+framing).
 
 ## Engine runtime `exo`
 
@@ -93,7 +107,7 @@ deadline), `ToolUseID` = the JSON-RPC id.
 2. Write a private (0600) MCP config into the run's spill dir:
    `{"mcpServers":{"artex":{"type":"http","url":"http://127.0.0.1:<port>/mcp/runs/<id>","headers":{"Authorization":"Bearer <token>"},"tool_prefix":false,"use_instructions":true,"trust_read_only_hints":true,"request_timeout_ms":1800000}}}`
 3. Start `ARTEX_EXO_BIN` (default `exo`) as the executor uid, cwd = run dir, with
-   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <worker max turns>] --max-duration <seconds>`
+   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <worker max turns>] --max-duration <seconds>`
    (`--allowed-tools` is required: exo's rules name an MCP tool by its prefixed name even with `tool_prefix: false`, and `dont-ask` denies every non-read-only MCP tool without a rule)
    plus the model settings from `ARTEX_EXO_ARGS` (split like a shell) or the task's LLM profile
    (`--provider anthropic|openai|openai-responses` from the profile format, Ollama as `openai`; `--base-url`, `--model`; the key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in exo's environment). The built-in names `Bash`, `Read` … are then
