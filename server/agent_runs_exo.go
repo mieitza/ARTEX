@@ -1,0 +1,407 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
+	"github.com/Autumn-27/norma/llm"
+)
+
+// Worker runtime exo (docs/artex-agent-runs.md, "Engine runtime exo"): with
+// ARTEX_WORKER_RUNTIME=exo the engine runs each claimed worker intent with the
+// exo binary, which reaches the intent's tools over /mcp/runs/{id}.
+
+// exoDisallowedTools are exo's own tools that ARTEX's (served over MCP) replace.
+const exoDisallowedTools = "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch"
+
+// exoKillGrace is how long exo gets between SIGTERM and SIGKILL.
+var exoKillGrace = 10 * time.Second
+
+// exoRequestTimeoutMS is the MCP request timeout exo is configured with: an
+// approval can hold a tools/call response this long.
+const exoRequestTimeoutMS = 1_800_000
+
+func workerRuntimeExo() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_WORKER_RUNTIME")), "exo")
+}
+
+func exoBinary() string {
+	if b := strings.TrimSpace(os.Getenv("ARTEX_EXO_BIN")); b != "" {
+		return b
+	}
+	return "exo"
+}
+
+// SetMCPListenAddr derives the loopback base URL exo uses for the MCP endpoint
+// from the server's listen address (host:port).
+func (e *Engine) SetMCPListenAddr(addr string) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return
+	}
+	e.mcpBaseURL = "http://127.0.0.1:" + port
+}
+
+// exoResult is the JSON object exo prints on stdout with --output-format json.
+type exoResult struct {
+	Reason string          `json:"reason"`
+	Text   string          `json:"text"`
+	Turns  int             `json:"turns"`
+	Usage  json.RawMessage `json:"usage"`
+}
+
+type exoUsage struct {
+	InputTokens      int `json:"input_tokens"`
+	OutputTokens     int `json:"output_tokens"`
+	CacheReadTokens  int `json:"cache_read_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens"`
+	// Anthropic-style names, accepted as well.
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+// parseExoResult reads the last JSON object exo printed on stdout.
+func parseExoResult(stdout []byte) (*exoResult, error) {
+	lines := strings.Split(strings.TrimSpace(string(stdout)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var r exoResult
+		if err := json.Unmarshal([]byte(line), &r); err == nil && r.Reason != "" {
+			return &r, nil
+		}
+	}
+	var r exoResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &r); err == nil && r.Reason != "" {
+		return &r, nil
+	}
+	return nil, errors.New("exo printed no JSON result")
+}
+
+// exoTerminalReason maps exo's reason onto the worker's TerminalReason.
+func exoTerminalReason(reason string) harness.TerminalReason {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "completed", "complete", "end_turn", "success", "done", "stop":
+		return harness.ReasonCompleted
+	case "max_turns":
+		return harness.ReasonMaxTurns
+	case "timeout", "max_duration", "deadline":
+		return harness.ReasonTimeout
+	case "prompt_too_long":
+		return harness.ReasonPromptTooLong
+	case "aborted", "aborted_tools", "interrupted", "cancelled", "canceled":
+		return harness.ReasonAbortedTools
+	default:
+		return harness.ReasonModelError
+	}
+}
+
+// exoMCPConfig is the private MCP config file exo reads (--mcp-config).
+func exoMCPConfig(url, token string) ([]byte, error) {
+	return json.MarshalIndent(map[string]any{
+		"mcpServers": map[string]any{
+			"artex": map[string]any{
+				"type":                  "http",
+				"url":                   url,
+				"headers":               map[string]string{"Authorization": "Bearer " + token},
+				"tool_prefix":           false,
+				"use_instructions":      true,
+				"trust_read_only_hints": true,
+				"request_timeout_ms":    exoRequestTimeoutMS,
+			},
+		},
+	}, "", "  ")
+}
+
+// exoArgs is exo's command line after the binary.
+func exoArgs(prompt, cfgPath string, maxTurns int, maxDur time.Duration, model []string) []string {
+	args := []string{"-p", prompt, "--workflow", "pentest", "--mcp-config", cfgPath,
+		"--disallowed-tools", exoDisallowedTools, "--permission-mode", "dont-ask", "--output-format", "json"}
+	if maxTurns > 0 {
+		args = append(args, "--max-turns", strconv.Itoa(maxTurns))
+	}
+	secs := int(maxDur / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	args = append(args, "--max-duration", strconv.Itoa(secs))
+	return append(args, model...)
+}
+
+// exoModelArgs returns exo's model arguments and environment: ARTEX_EXO_ARGS
+// when set (split like a shell; the key is then exo's own business), else
+// the task's resolved LLM profile.
+func (e *Engine) exoModelArgs(ctx context.Context, t *Task) ([]string, []string, error) {
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_EXO_ARGS")); raw != "" {
+		args, err := splitShellWords(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("ARTEX_EXO_ARGS: %w", err)
+		}
+		return args, nil, nil
+	}
+	if e.exoModel == nil {
+		return nil, nil, nil
+	}
+	args, env := e.exoModel(ctx, t)
+	return args, env, nil
+}
+
+// exoModelFromConfig turns a resolved LLM profile into exo's arguments and
+// environment.
+func exoModelFromConfig(cfg agent.Config) (args, env []string) {
+	if cfg.BaseURL != "" {
+		args = append(args, "--base-url", cfg.BaseURL)
+	}
+	if cfg.Model != "" {
+		args = append(args, "--model", cfg.Model)
+	}
+	if cfg.APIKey != "" {
+		if cfg.Format == llm.FormatAnthropic {
+			env = append(env, "ANTHROPIC_API_KEY="+cfg.APIKey)
+		} else {
+			env = append(env, "OPENAI_API_KEY="+cfg.APIKey)
+		}
+	}
+	return args, env
+}
+
+// executeExo runs one claimed intent with exo. The run's tools are served
+// while exo runs; the result's reason becomes the worker's TerminalReason.
+func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *agent.Worker, taskID int64, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity)) (harness.TerminalReason, agent.WriteCounts, error) {
+	maxTurns, maxDur := worker.RunLimits(ctx)
+	ttl := agentRunDefaultTTL
+	if maxDur > 0 {
+		ttl = maxDur + 5*time.Minute // room for exo's own wrap-up and shutdown
+	}
+	ttl = min(ttl, agentRunMaxTTL)
+	if maxDur <= 0 {
+		maxDur = agentRunDefaultTTL
+	}
+	run, token, err := e.m.pg.CreateAgentRun(ctx, taskID, t.Store.ID(), intent.ID, "worker", "engine", e.agentRunExpiry(t, ttl))
+	if err != nil {
+		return "", agent.WriteCounts{}, fmt.Errorf("create agent run: %w", err)
+	}
+	rt := e.openAgentRun(ctx, t, name, worker, taskID, intent, hooks, emit, run)
+	finished := false
+	defer func() {
+		reason := e.closeAgentRun(rt, ctx, finished)
+		log.Printf("[agent-run %s] exo run of task %s intent #%d ended: %s", run.ID, t.ID, intent.ID, reason)
+	}()
+	fail := func(err error) (harness.TerminalReason, agent.WriteCounts, error) {
+		rt.emit(db.Activity{Kind: "result", IsError: true, Summary: "exo: " + firstLineOf(err.Error()), Detail: err.Error()})
+		return "", rt.kit.Writes(), err
+	}
+	if e.mcpBaseURL == "" {
+		return fail(errors.New("exo runtime: the server's listen address is unknown"))
+	}
+	model, modelEnv, err := e.exoModelArgs(ctx, t)
+	if err != nil {
+		return fail(err)
+	}
+	cfg, err := exoMCPConfig(e.mcpBaseURL+"/mcp/runs/"+run.ID, token)
+	if err != nil {
+		return fail(err)
+	}
+	cfgPath := filepath.Join(rt.kit.OutputDir(), "exo-mcp-"+run.ID+".json")
+	if err := writeExoConfig(cfgPath, cfg, e.killExecPriv); err != nil {
+		return fail(fmt.Errorf("write exo MCP config: %w", err))
+	}
+	defer os.Remove(cfgPath)
+
+	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, maxTurns, maxDur, model)...)
+	cmd.Dir = rt.kit.RunDir()
+	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
+	cmd.Env = append(cmd.Env, modelEnv...)
+	applyExecCredential(cmd, e.killExecPriv)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = exoKillGrace
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
+	rt.emit(db.Activity{Kind: "text", Summary: "exo started (agent run " + run.ID + ")", Detail: strings.Join(cmd.Args, " ")})
+	runErr := cmd.Run()
+	wrote := rt.kit.Writes()
+	if ctx.Err() != nil {
+		return "", wrote, ctx.Err() // pause / kill / delete / shutdown: runIntent settles it
+	}
+	if rt.released() {
+		r, err := agentRunOutcome(wrote)
+		return r, wrote, err
+	}
+	res, perr := parseExoResult(stdout.Bytes())
+	if perr != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if runErr != nil {
+			return fail(fmt.Errorf("exo failed: %v: %s", runErr, detail))
+		}
+		return fail(fmt.Errorf("exo: %v: %s", perr, detail))
+	}
+	finished = true
+	reason := exoTerminalReason(res.Reason)
+	act := db.Activity{Kind: "result", IsError: reason == harness.ReasonModelError, Summary: firstLineOf(res.Text), Detail: res.Text}
+	if act.Summary == "" {
+		act.Summary = "exo finished: " + res.Reason
+	}
+	var u exoUsage
+	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
+		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationInputTokens)
+		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
+	}
+	rt.emit(act)
+	if reason == harness.ReasonModelError {
+		return reason, wrote, fmt.Errorf("exo ended with %q: %s", res.Reason, firstLineOf(res.Text))
+	}
+	return reason, wrote, nil
+}
+
+// writeExoConfig writes the config 0600, owned by the executor when exo runs
+// as the executor.
+func writeExoConfig(path string, data []byte, priv ExecPrivilege) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o770); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if priv.Enabled {
+		if err := f.Chown(int(priv.UID), int(priv.GID)); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	return f.Close()
+}
+
+type limitedBuffer struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if room := l.max - l.buf.Len(); room > 0 {
+		l.buf.Write(p[:min(len(p), room)])
+	}
+	return len(p), nil
+}
+
+func firstLineOf(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
+	if len(s) > 400 {
+		s = s[:400] + "…"
+	}
+	return s
+}
+
+// splitShellWords splits s like a POSIX shell: whitespace separates words,
+// single quotes keep everything, double quotes keep everything but \" and \\,
+// a backslash outside quotes escapes the next character.
+func splitShellWords(s string) ([]string, error) {
+	var out []string
+	var cur strings.Builder
+	inWord := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\'':
+			j := strings.IndexByte(s[i+1:], '\'')
+			if j < 0 {
+				return nil, errors.New("unterminated single quote")
+			}
+			cur.WriteString(s[i+1 : i+1+j])
+			i += j + 1
+			inWord = true
+		case c == '"':
+			i++
+			for ; i < len(s) && s[i] != '"'; i++ {
+				if s[i] == '\\' && i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+					i++
+				}
+				cur.WriteByte(s[i])
+			}
+			if i >= len(s) {
+				return nil, errors.New("unterminated double quote")
+			}
+			inWord = true
+		case c == '\\':
+			if i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+			}
+			inWord = true
+		case c == ' ' || c == '\t' || c == '\n':
+			if inWord {
+				out = append(out, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		out = append(out, cur.String())
+	}
+	return out, nil
+}
+
+// WithListenAddr tells the server its HTTP listen address (host:port), which
+// the exo worker runtime needs to reach the MCP endpoint over loopback.
+func WithListenAddr(addr string) Option {
+	return func(s *Server) { s.listenAddr = addr }
+}
+
+// exoModelForTask resolves the LLM profile a Go worker of t would use (the
+// worker's agent binding, else the run's rotation pin or the task chain's
+// active profile, else the global provider) into exo's model arguments.
+func (s *Server) exoModelForTask(ctx context.Context, t *Task) (args, env []string) {
+	if _, cfg, _, ok := s.agentBindingProvider("worker"); ok {
+		return exoModelFromConfig(cfg)
+	}
+	state := t.llmStateSnapshot()
+	var id *int64
+	if pin, ok := llmProfilePinFrom(ctx); ok {
+		id = &pin
+	} else if len(state.ProfileIDs) > 0 {
+		id = state.ActiveID
+	}
+	if id != nil {
+		if _, cfg, ok := s.providerForProfile(*id); ok {
+			return exoModelFromConfig(cfg)
+		}
+		return nil, nil
+	}
+	if _, cfg, ok := s.globalProvider(); ok {
+		return exoModelFromConfig(cfg)
+	}
+	return nil, nil
+}

@@ -118,6 +118,13 @@ type Engine struct {
 	killDataDir  string
 	killExecPriv ExecPrivilege
 	dropCnt      sync.Map // taskID -> *int64, running count of dropped (unpersistable) activity records
+	agentRuns    sync.Map // run id -> *agentRunRuntime, live agent runs (agent_runs.go)
+	operatorRuns sync.Map // intent id -> *operatorRun, operator runs about to start
+	// exoModel resolves exo's model arguments and environment for a task's
+	// worker (the task's LLM profile); set by the server.
+	exoModel func(ctx context.Context, t *Task) (args, env []string)
+	// mcpBaseURL is the loopback base URL exo reaches the MCP endpoint at.
+	mcpBaseURL string
 
 	// deleteMu makes installing the delete barrier atomic with registering a new
 	// task operation. Once BeginDelete returns, every admitted writer is reflected
@@ -1439,7 +1446,6 @@ func (e *Engine) intentWorkContext(ctx context.Context, t *Task) (ectx, workCtx 
 // while the worker is busy, and every intent state write below is fenced on it,
 // so a worker whose claim was taken over cannot overwrite the new claimer.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, token, requestID, message string) bool {
-	hasChatMessage := message != ""
 	e.stampFirstRun(t) // first real execution → stamp first_run_at + compute the deadline (only for tasks with a timeout)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
@@ -1498,11 +1504,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
-	if hasChatMessage {
-		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
-	} else {
-		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
-	}
+	reason, wrote, err = e.executeIntent(workCtx, t, name, worker, wTaskID, intent, hooks, emit, requestID, message)
 	e.EndLLMCall(t.ID)
 	// model_error finish → a few extra reruns (retry after backoff). Retry only while
 	// the intent still belongs to this work and the task is not paused/killed/cancelled
@@ -1517,11 +1519,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			break // cancelled during backoff (kill/pause) → handled by the branches below
 		}
 		e.BeginLLMCall(t.ID)
-		if hasChatMessage {
-			reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
-		} else {
-			reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
-		}
+		reason, wrote, err = e.executeIntent(workCtx, t, name, worker, wTaskID, intent, hooks, emit, requestID, message)
 		e.EndLLMCall(t.ID)
 	}
 	stopHeartbeat() // no longer busy: the state writes below follow within the just-renewed claim
@@ -1660,6 +1658,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 			log.Printf("[worker %s] task %s intent #%d failed to persist the planner stop: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d killed (stopped)", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		t.Notify()
+		return true
+	}
+	// An agent run (agent_runs.go) ended without writing anything: the intent
+	// goes back to the queue, as a released claim.
+	if errors.Is(err, errAgentRunReleased) {
+		if serr := t.Store.SettleIntentClaim(intent.ID, token, "open"); serr != nil {
+			log.Printf("[worker %s] task %s intent #%d failed to return the released intent: %v", name, t.ID, intent.ID, serr)
+		}
+		log.Printf("[worker %s] task %s intent #%d released by its agent run without writes (open)", name, t.ID, intent.ID)
 		e.touch(t.ID)
 		t.Notify()
 		return true
