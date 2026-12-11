@@ -15,6 +15,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -27,7 +28,12 @@ import (
 // exo binary, which reaches the intent's tools over /mcp/runs/{id}.
 
 // exoDisallowedTools are exo's own tools that ARTEX's (served over MCP) replace.
-const exoDisallowedTools = "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch"
+const exoDisallowedTools = "Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch"
+
+// exoAllowedTools lets the run's own tools through --permission-mode dont-ask:
+// exo's rules name an MCP tool by its prefixed name even when tool_prefix is
+// off, and dont-ask denies every MCP tool that is not read-only without a rule.
+const exoAllowedTools = "mcp__artex__*"
 
 // exoKillGrace is how long exo gets between SIGTERM and SIGKILL.
 var exoKillGrace = 10 * time.Second
@@ -70,6 +76,8 @@ type exoUsage struct {
 	OutputTokens     int `json:"output_tokens"`
 	CacheReadTokens  int `json:"cache_read_tokens"`
 	CacheWriteTokens int `json:"cache_write_tokens"`
+	// exo's own name for cache writes.
+	CacheCreationTokens int `json:"cache_creation_tokens"`
 	// Anthropic-style names, accepted as well.
 	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
@@ -95,22 +103,42 @@ func parseExoResult(stdout []byte) (*exoResult, error) {
 	return nil, errors.New("exo printed no JSON result")
 }
 
-// exoTerminalReason maps exo's reason onto the worker's TerminalReason.
+// exoTerminalReason maps exo's reason onto the worker's TerminalReason. exo
+// prints CamelCase reasons (Completed, MaxTurns, Timeout, ...); snake_case is
+// accepted too.
 func exoTerminalReason(reason string) harness.TerminalReason {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
+	switch snakeReason(reason) {
 	case "completed", "complete", "end_turn", "success", "done", "stop":
 		return harness.ReasonCompleted
-	case "max_turns":
+	case "max_turns", "max_cost", "max_output_tokens":
 		return harness.ReasonMaxTurns
 	case "timeout", "max_duration", "deadline":
 		return harness.ReasonTimeout
 	case "prompt_too_long":
 		return harness.ReasonPromptTooLong
-	case "aborted", "aborted_tools", "interrupted", "cancelled", "canceled":
+	case "aborted", "aborted_tools", "aborted_streaming", "interrupted", "cancelled", "canceled",
+		// The run ended on its own terms without a model failure: settle it like an
+		// aborted worker (the intent is done; what it wrote stays).
+		"refused", "permission_denied", "invalid_output", "stop_hook_prevented", "hook_stopped":
 		return harness.ReasonAbortedTools
 	default:
 		return harness.ReasonModelError
 	}
+}
+
+// snakeReason turns "MaxTurns" into "max_turns" and lowercases the rest.
+func snakeReason(reason string) string {
+	var b strings.Builder
+	for i, r := range strings.TrimSpace(reason) {
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				b.WriteByte('_')
+			}
+			r = unicode.ToLower(r)
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // exoMCPConfig is the private MCP config file exo reads (--mcp-config).
@@ -133,7 +161,8 @@ func exoMCPConfig(url, token string) ([]byte, error) {
 // exoArgs is exo's command line after the binary.
 func exoArgs(prompt, cfgPath string, maxTurns int, maxDur time.Duration, model []string) []string {
 	args := []string{"-p", prompt, "--workflow", "pentest", "--mcp-config", cfgPath,
-		"--disallowed-tools", exoDisallowedTools, "--permission-mode", "dont-ask", "--output-format", "json"}
+		"--disallowed-tools", exoDisallowedTools, "--allowed-tools", exoAllowedTools,
+		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
 	if maxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(maxTurns))
 	}
@@ -166,6 +195,15 @@ func (e *Engine) exoModelArgs(ctx context.Context, t *Task) ([]string, []string,
 // exoModelFromConfig turns a resolved LLM profile into exo's arguments and
 // environment.
 func exoModelFromConfig(cfg agent.Config) (args, env []string) {
+	// exo's wire format; it defaults to anthropic. Ollama speaks the OpenAI API.
+	switch cfg.Format {
+	case llm.FormatAnthropic:
+		args = append(args, "--provider", "anthropic")
+	case llm.FormatOpenAIResponses:
+		args = append(args, "--provider", "openai-responses")
+	default:
+		args = append(args, "--provider", "openai")
+	}
 	if cfg.BaseURL != "" {
 		args = append(args, "--base-url", cfg.BaseURL)
 	}
@@ -261,7 +299,7 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	}
 	var u exoUsage
 	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
-		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationInputTokens)
+		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
 		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
 	}
 	rt.emit(act)

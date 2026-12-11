@@ -18,6 +18,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/norma/harness"
 )
 
 // agentRunEnv is a server with one task whose worker is configured, plus an
@@ -460,10 +461,10 @@ if m == "write":
         "intent_id": intent, "summary": "exo saw the banner", "detail": "nc example.test 22",
         "evidence": "SSH-2.0-OpenSSH_9.6", "confidence": "observed", "source": "target_response"}}})
     json.dump(r, open(os.path.join(out, "fact.json"), "w"))
-reason = "max_turns" if m == "turns" else "completed"
+reason = "MaxTurns" if m == "turns" else "Completed"
 print("log line before the result")
-print(json.dumps({"reason": reason, "text": "exo summary line\nmore", "turns": 3,
-                  "usage": {"input_tokens": 11, "output_tokens": 7, "cache_read_tokens": 2}}))
+print(json.dumps({"type": "result", "reason": reason, "text": "exo summary line\nmore", "turns": 3,
+                  "usage": {"input_tokens": 11, "output_tokens": 7, "cache_read_tokens": 2, "cache_creation_tokens": 5}}))
 `
 
 func TestAgentRunExoRuntime(t *testing.T) {
@@ -519,7 +520,8 @@ func TestAgentRunExoRuntime(t *testing.T) {
 	}
 	cfgPath := argv[5]
 	wantPrefix := []string{"-p", "", "--workflow", "pentest", "--mcp-config", cfgPath,
-		"--disallowed-tools", "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch", "--permission-mode", "dont-ask", "--output-format", "json"}
+		"--disallowed-tools", "Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch", "--allowed-tools", "mcp__artex__*",
+		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
 	for i, w := range wantPrefix {
 		if i == 1 {
 			if !strings.Contains(argv[1], "Grab the SSH banner") || !strings.Contains(argv[1], fmt.Sprintf("Intent id: %d", intentID)) {
@@ -532,7 +534,7 @@ func TestAgentRunExoRuntime(t *testing.T) {
 		}
 	}
 	joined := strings.Join(argv, " ")
-	if !strings.Contains(joined, "--max-duration ") || !strings.Contains(joined, "--model mock-model") || !strings.Contains(joined, "--base-url "+env.llmTS.URL+"/v1") {
+	if !strings.Contains(joined, "--max-duration ") || !strings.Contains(joined, "--model mock-model") || !strings.Contains(joined, "--provider openai ") || !strings.Contains(joined, "--base-url "+env.llmTS.URL+"/v1") {
 		t.Fatalf("argv %q", argv)
 	}
 	if call["openai_key"] != "sk-test-key" || call["exec_task"] != env.task.ID {
@@ -676,5 +678,19 @@ func TestAgentRunExpiryAndPause(t *testing.T) {
 	waitState(paused, "open")
 	if code, _ := env.api("POST", "/api/tasks/"+env.task.ID+"/agent-runs", "{}"); code != 409 {
 		t.Fatalf("create on a paused task: %d", code)
+	}
+}
+
+func TestExoTerminalReasonCamelCase(t *testing.T) {
+	for in, want := range map[string]harness.TerminalReason{
+		"Completed": harness.ReasonCompleted, "MaxTurns": harness.ReasonMaxTurns, "MaxCost": harness.ReasonMaxTurns,
+		"MaxOutputTokens": harness.ReasonMaxTurns, "Timeout": harness.ReasonTimeout, "PromptTooLong": harness.ReasonPromptTooLong,
+		"AbortedStreaming": harness.ReasonAbortedTools, "Refused": harness.ReasonAbortedTools, "PermissionDenied": harness.ReasonAbortedTools,
+		"InvalidOutput": harness.ReasonAbortedTools, "HookStopped": harness.ReasonAbortedTools, "ModelError": harness.ReasonModelError,
+		"max_turns": harness.ReasonMaxTurns, "": harness.ReasonModelError,
+	} {
+		if got := exoTerminalReason(in); got != want {
+			t.Errorf("%q -> %q, want %q", in, got, want)
+		}
 	}
 }
