@@ -153,3 +153,39 @@ func TestRunToolKitCall(t *testing.T) {
 		t.Fatalf("boundary off: %+v", r)
 	}
 }
+
+// The agent-run MCP endpoint (RunToolKit) and the Go worker (Worker.execute)
+// build their tools from the same workerBaseTools, so they serve the same
+// worker tool set — parity. Pin that full set: it is more than the old 15-tool
+// pilot subset, carries the core worker tools, and keeps the deliberate
+// MultiEdit/Glob/Grep exclusion (precise edits use Edit, search goes through
+// Bash). A future change that let either call site drift fails here.
+func TestWorkerToolSetParity(t *testing.T) {
+	w := NewWorker(nil, "test-model", t.TempDir(), nil, 0, 1)
+	tsx := NewToolSet(nil, "work#1")
+	tsx.SetCoverageEnabled(true) // keep coverage tools; ghidra stays dropped (no sidecar)
+	got := w.workerBaseTools(tsx)
+	have := make(map[string]bool, len(got))
+	for _, tl := range got {
+		have[tl.Name()] = true
+	}
+	if len(got) <= 15 {
+		t.Fatalf("expected the full worker tool set (>15 tools), got %d", len(got))
+	}
+	for _, want := range []string{
+		"get_intent_context", "task_brief", "network_access",
+		"record_fact", "report_finding", "list_findings",
+		"insert_assets", "list_assets", "ingest_scan_output",
+		"knowledge_lookup", "node_detail",
+		"Bash", "Read", "Write", "Edit",
+	} {
+		if !have[want] {
+			t.Errorf("worker tool set is missing %q", want)
+		}
+	}
+	for _, absent := range []string{"MultiEdit", "Glob", "Grep"} {
+		if have[absent] {
+			t.Errorf("worker tool set should not offer %q (search goes through Bash)", absent)
+		}
+	}
+}

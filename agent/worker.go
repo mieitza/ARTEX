@@ -204,6 +204,23 @@ func defaultToolsExcept(base string, exclude ...string) []actool.CoreTool {
 	return out
 }
 
+// workerBaseTools is the worker role's deterministic tool set, in offered
+// order: the built-in worker tools (minus the coverage tools when coverage is
+// off and the ghidra tools when the sidecar is unconfigured), the host extra
+// tools (traffic/oast), and the SDK default tools except MultiEdit/Glob/Grep.
+// It is the list before the per-session skills/MCP augmentation. Both the Go
+// worker (Worker.execute) and the agent-run MCP endpoint (RunToolKit) build
+// their tools from this, so the two stay at parity (see the parity test and
+// docs/artex-agent-runs.md). tsx must already have its coverage flag set.
+func (w *Worker) workerBaseTools(tsx *ToolSet) []actool.CoreTool {
+	base := tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools()))
+	out := make([]actool.CoreTool, 0, len(base)+len(w.extraTools)+8)
+	out = append(out, base...)
+	out = append(out, w.extraTools...)
+	out = append(out, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
+	return out
+}
+
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
 
 func (w *Worker) compactionWindow() int {
@@ -643,12 +660,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.DropUnconfiguredGhidraTools(tsx.DropCoverageTools(tsx.WorkerTools())), w.extraTools...)
 	// The worker deliberately gets no MultiEdit/Glob/Grep: precise file edits use Edit,
 	// searching goes through Bash(grep/find) — narrowing the tool surface and reducing
 	// low-value calls. The rest of the SDK default tools (Read/Write/Edit/LS/Bash/Sleep)
-	// are kept as usual.
-	base = append(base, defaultToolsExcept(w.workDir, "MultiEdit", "Glob", "Grep")...)
+	// are kept as usual. workerBaseTools is shared with the agent-run MCP endpoint.
+	base := w.workerBaseTools(tsx)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	// Worker-only loop guards: the failure-loop guard pauses the intent for
 	// operator input after three identical deterministic tool failures (#894);

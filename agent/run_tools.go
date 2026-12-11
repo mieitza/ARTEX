@@ -23,14 +23,10 @@ import (
 // intent, wired exactly as Worker.execute wires them, served to an external
 // agent (exo) over the /mcp/runs/{id} endpoint instead of to a Norma session.
 
-// PilotWorkerToolNames is the worker role's tool set over MCP (pilot), in the
-// order tools/list returns it.
-var PilotWorkerToolNames = []string{
-	"get_intent_context", "task_brief", "network_access",
-	"Bash", "Read", "Grep", "Glob", "Write",
-	"ingest_scan_output", "insert_assets", "list_assets", "record_fact",
-	"list_findings", "report_finding", "knowledge_lookup",
-}
+// The worker role's tool set over MCP is the full worker tool set — the same
+// list the Go worker runs (Worker.workerBaseTools) — so the endpoint and the
+// Go worker stay at parity. tools/list returns it in that build order. (The
+// pilot served only a 15-tool subset; see docs/artex-agent-runs.md.)
 
 // RunToolKit holds one run's tools and the ToolContext fields a harness would
 // give them. Call is safe for concurrent use: calls of tools that are not
@@ -46,7 +42,7 @@ type RunToolKit struct {
 	mu        sync.RWMutex
 }
 
-// RunToolKit builds the pilot worker tools of intent. The returned kit's Context
+// RunToolKit builds the full worker tool set for intent (parity with the Go worker). The returned kit's Context
 // carries the same run values Worker.execute adds (run info, review context); the
 // caller derives each call's context from it. As in Worker.execute, the intent's
 // target assets join the task's test scope.
@@ -68,22 +64,11 @@ func (w *Worker) RunToolKit(ctx context.Context, name string, taskID int64, as *
 	if swn := seedWriteNotifyFrom(ctx); swn != nil {
 		tsx.SetNotify(swn)
 	}
-	all := append(tsx.WorkerTools(), defaultTools(w.workDir)...)
-	byName := make(map[string]actool.CoreTool, len(PilotWorkerToolNames))
-	want := make(map[string]bool, len(PilotWorkerToolNames))
-	for _, n := range PilotWorkerToolNames {
-		want[n] = true
-	}
-	for _, t := range all {
-		if want[t.Name()] {
-			byName[t.Name()] = t
-		}
-	}
-	tools := make([]actool.CoreTool, 0, len(byName))
-	for _, n := range PilotWorkerToolNames {
-		if t, ok := byName[n]; ok {
-			tools = append(tools, t)
-		}
+	// The full worker tool set, exactly as the Go worker builds it (parity).
+	tools := w.workerBaseTools(tsx)
+	byName := make(map[string]actool.CoreTool, len(tools))
+	for _, t := range tools {
+		byName[t.Name()] = t
 	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
@@ -109,7 +94,7 @@ func (w *Worker) RunToolKit(ctx context.Context, name string, taskID int64, as *
 // Context is the run context the kit was built with, plus the run values.
 func (k *RunToolKit) Context() context.Context { return k.ctx }
 
-// Tools returns the kit's tools in PilotWorkerToolNames order.
+// Tools returns the kit's tools in worker build order.
 func (k *RunToolKit) Tools() []actool.CoreTool { return k.tools }
 
 // RunDir is the run's working directory (EnsureRunDir).
