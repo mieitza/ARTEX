@@ -115,8 +115,9 @@ func TestNoRawRouteRegistration(t *testing.T) {
 	}
 }
 
-// rootRouteAllowed reports whether a root mux call registers one of the two
-// allowed patterns.
+// rootRouteAllowed reports whether a root mux call registers one of the
+// allowed patterns. /mcp/runs/{run_id} authenticates with its run token, not a
+// session (agent_runs_http.go).
 func rootRouteAllowed(method string, call *ast.CallExpr) bool {
 	if len(call.Args) == 0 {
 		return false
@@ -129,7 +130,7 @@ func rootRouteAllowed(method string, call *ast.CallExpr) bool {
 	if err != nil {
 		return false
 	}
-	return (method == "Handle" && pattern == "/api/") || (method == "HandleFunc" && pattern == "/")
+	return (method == "Handle" && pattern == "/api/") || (method == "HandleFunc" && (pattern == "/" || pattern == "/mcp/runs/{run_id}"))
 }
 
 // The real handler answers 401 without a session for every authenticated
