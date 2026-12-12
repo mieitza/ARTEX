@@ -80,6 +80,10 @@ services:
       # disables it. Cost: about 154 bytes per tool result plus one system note.
       ARTEX_UNTRUSTED_BOUNDARY: ${ARTEX_UNTRUSTED_BOUNDARY:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
+      # Worker runtime: go (default) | exo (docs/artex-agent-runs.md).
+      ARTEX_WORKER_RUNTIME: ${ARTEX_WORKER_RUNTIME:-}
+      ARTEX_EXO_BIN: ${ARTEX_EXO_BIN:-}
+      ARTEX_EXO_ARGS: ${ARTEX_EXO_ARGS:-}
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
       ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}

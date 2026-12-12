@@ -53,6 +53,10 @@ type Server struct {
 	engine *Engine
 	ctx    context.Context
 
+	// listenAddr is the HTTP listen address (WithListenAddr); the exo worker
+	// runtime reaches /mcp/runs/{id} on its port over loopback.
+	listenAddr string
+
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
 
@@ -230,6 +234,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		o(s)
 	}
 	s.engine.SetKillSwitchConfig(dataDir, s.execPriv)
+	s.engine.SetMCPListenAddr(s.listenAddr)
+	s.engine.exoModel = s.exoModelForTask
 	s.engine.SetSandbox(s.sandboxClient, s.sandboxMode, dataDir)
 	if s.sandboxMode != "" {
 		agent.SetSandboxExecutor(&agent.SandboxExecutor{
@@ -379,6 +385,15 @@ func (s *Server) restoreTaskRuntimes() {
 	m := s.m
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
+	// A run's tool runtime lives in the process that started it; the reset
+	// below returns the runs' intents to the queue.
+	if m.pg != nil {
+		if n, err := m.pg.EndOpenAgentRuns(s.ctx, db.AgentRunKilled); err != nil {
+			log.Printf("[agent-run] ending runs left open by the previous process failed: %v", err)
+		} else if n > 0 {
+			log.Printf("[agent-run] ended %d runs left open by the previous process", n)
+		}
+	}
 	for _, t := range m.LoadExisting() {
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
@@ -1158,6 +1173,11 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PUT /api/intercept/judge", perm.Authenticated, s.interceptSetJudgeConfig)
 	s.handle(mux, "GET /api/intercept/judge/usage", perm.Authenticated, s.interceptJudgeUsage) // cumulative token usage of fallback approval
 
+	// Agent runs: an external agent (exo) works one claimed intent over /mcp/runs/{run_id}.
+	s.handle(mux, "POST /api/tasks/{id}/agent-runs", perm.Authenticated, s.createAgentRun)
+	s.handle(mux, "GET /api/tasks/{id}/agent-runs", perm.Authenticated, s.listAgentRuns)
+	s.handle(mux, "DELETE /api/agent-runs/{run_id}", perm.Authenticated, s.deleteAgentRun)
+
 	return mux
 }
 
@@ -1184,6 +1204,8 @@ func (s *Server) handlerFor(mux *apiMux) http.Handler {
 	})
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
+	// Per-run MCP endpoint: authenticated by the run token only (agent_runs_http.go).
+	root.HandleFunc("/mcp/runs/{run_id}", s.mcpRun)
 	webui := s.webuiHandler()
 	root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		// Document-only headers; the shared ones come from securityHeaders.

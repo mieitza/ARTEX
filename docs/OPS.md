@@ -44,6 +44,7 @@ boundary and trusted proxies. No password or token value is ever logged there.
 | Secret encryption key | `ARTEX_SECRET_KEY` → `<key dir>/secret.key` → newly generated key file | `db.InitSecrets` |
 | Noise profile | `ARTEX_NOISE_PROFILE` (`off` default; `quiet`, `balanced`, `aggressive`), also settable in UI | `egress.ProfileFromEnv` |
 | Untrusted-output boundary | on by default; `ARTEX_UNTRUSTED_BOUNDARY=0\|false\|off\|no` disables it | `agent/untrusted_boundary.go` |
+| Worker runtime | `ARTEX_WORKER_RUNTIME` (`go` default; `exo` runs each claimed worker intent with exo over `/mcp/runs/{id}`), `ARTEX_EXO_BIN` (default `exo`), `ARTEX_EXO_ARGS` (model arguments, split like a shell; unset = the task's LLM profile) | `server/agent_runs_exo.go`, `docs/artex-agent-runs.md` |
 | Trusted proxies for login rate limit | `ARTEX_TRUSTED_PROXIES` (comma-separated IPs/CIDRs; empty trusts none) | `server.ParseTrustedProxies` |
 | Target user agent | `ARTEX_TARGET_USER_AGENT` (applied by non-`off` noise profiles) | `egress.ProfileByName` |
 | Budgets | `ARTEX_TASK_BUDGET_TOKENS` / `_TURNS`, `ARTEX_INTENT_BUDGET_TOKENS` / `_TURNS` | `agent/budget.go` |
