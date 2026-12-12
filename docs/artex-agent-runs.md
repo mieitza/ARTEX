@@ -107,8 +107,9 @@ framing).
 2. Write a private (0600) MCP config into the run's spill dir:
    `{"mcpServers":{"artex":{"type":"http","url":"http://127.0.0.1:<port>/mcp/runs/<id>","headers":{"Authorization":"Bearer <token>"},"tool_prefix":false,"use_instructions":true,"trust_read_only_hints":true,"request_timeout_ms":1800000}}}`
 3. Start `ARTEX_EXO_BIN` (default `exo`) as the executor uid, cwd = run dir, with
-   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <worker max turns>] --max-duration <seconds>`
-   (`--allowed-tools` is required: exo's rules name an MCP tool by its prefixed name even with `tool_prefix: false`, and `dont-ask` denies every non-read-only MCP tool without a rule)
+   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <N>] --max-duration <seconds>`
+   (`--allowed-tools` is required: exo's rules name an MCP tool by its prefixed name even with `tool_prefix: false`, and `dont-ask` denies every non-read-only MCP tool without a rule.
+   `--max-turns <N>` is `min(the worker turn budget, ARTEX_EXO_MAX_TURNS)`; `ARTEX_EXO_MAX_TURNS` defaults to 40 and 0 disables the cap. A capped run ends cleanly — exo reports `MaxTurns` and settles — with its facts already written.)
    plus the model settings from `ARTEX_EXO_ARGS` (split like a shell) or the task's LLM profile
    (`--provider anthropic|openai|openai-responses` from the profile format, Ollama as `openai`; `--base-url`, `--model`; the key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in exo's environment). The built-in names `Bash`, `Read` … are then
    ARTEX's tools, served over MCP.

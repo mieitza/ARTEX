@@ -42,6 +42,28 @@ const exoAllowedTools = "mcp__artex__*"
 // exoKillGrace is how long exo gets between SIGTERM and SIGKILL.
 var exoKillGrace = 10 * time.Second
 
+// exoDefaultMaxTurns caps an exo worker run's model turns when
+// ARTEX_EXO_MAX_TURNS is unset. Pilot worker intents ran ~16–36 turns, with a
+// few exploratory ones past 40; 40 guards that tail without clipping normal
+// runs. A capped run ends cleanly (exo reports MaxTurns and settles) and its
+// facts are already written back as it goes.
+const exoDefaultMaxTurns = 40
+
+// exoMaxTurns is the configured exo worker turn cap (ARTEX_EXO_MAX_TURNS), or
+// exoDefaultMaxTurns when the variable is unset or invalid. An explicit 0
+// disables the cap.
+func exoMaxTurns() int {
+	v := strings.TrimSpace(os.Getenv("ARTEX_EXO_MAX_TURNS"))
+	if v == "" {
+		return exoDefaultMaxTurns
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return exoDefaultMaxTurns
+	}
+	return n
+}
+
 // exoRequestTimeoutMS is the MCP request timeout exo is configured with: an
 // approval can hold a tools/call response this long.
 const exoRequestTimeoutMS = 1_800_000
@@ -228,6 +250,10 @@ func exoModelFromConfig(cfg agent.Config) (args, env []string) {
 // while exo runs; the result's reason becomes the worker's TerminalReason.
 func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *agent.Worker, taskID int64, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity)) (harness.TerminalReason, agent.WriteCounts, error) {
 	maxTurns, maxDur := worker.RunLimits(ctx)
+	// Cap exo worker turns (ARTEX_EXO_MAX_TURNS); a smaller RunLimits budget wins.
+	if cap := exoMaxTurns(); cap > 0 && (maxTurns <= 0 || cap < maxTurns) {
+		maxTurns = cap
+	}
 	ttl := agentRunDefaultTTL
 	if maxDur > 0 {
 		ttl = maxDur + 5*time.Minute // room for exo's own wrap-up and shutdown
