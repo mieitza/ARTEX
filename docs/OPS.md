@@ -46,6 +46,7 @@ boundary and trusted proxies. No password or token value is ever logged there.
 | Untrusted-output boundary | on by default; `ARTEX_UNTRUSTED_BOUNDARY=0\|false\|off\|no` disables it | `agent/untrusted_boundary.go` |
 | Tool-result aging | on by default; `ARTEX_TOOL_RESULT_AGING=0\|false\|off\|no` disables it | `agent/aging.go` |
 | Empty-reply nudge | on by default; `ARTEX_EMPTY_REPLY_NUDGE=0\|false\|off\|no` disables it | `agent/emptyreply.go` |
+| Worker runtime | `ARTEX_WORKER_RUNTIME` (`go` default; `exo` runs each claimed worker intent with exo over `/mcp/runs/{id}`), `ARTEX_EXO_BIN` (default `exo`), `ARTEX_EXO_ARGS` (model arguments, split like a shell; unset = the task's LLM profile) | `server/agent_runs_exo.go`, `docs/artex-agent-runs.md` |
 | Trusted proxies for login rate limit | `ARTEX_TRUSTED_PROXIES` (comma-separated IPs/CIDRs; empty trusts none) | `server.ParseTrustedProxies` |
 | Target user agent | `ARTEX_TARGET_USER_AGENT` (applied by non-`off` noise profiles) | `egress.ProfileByName` |
 | Budgets | `ARTEX_TASK_BUDGET_TOKENS` / `_TURNS`, `ARTEX_INTENT_BUDGET_TOKENS` / `_TURNS` | `agent/budget.go` |

@@ -84,6 +84,10 @@ services:
       # Empty-reply nudge: on by default (empty = on); set 0 to disable.
       ARTEX_EMPTY_REPLY_NUDGE: ${ARTEX_EMPTY_REPLY_NUDGE:-}
       ARTEX_UPDATE_CHECK: ${ARTEX_UPDATE_CHECK:-}
+      # Worker runtime: go (default) | exo (docs/artex-agent-runs.md).
+      ARTEX_WORKER_RUNTIME: ${ARTEX_WORKER_RUNTIME:-}
+      ARTEX_EXO_BIN: ${ARTEX_EXO_BIN:-}
+      ARTEX_EXO_ARGS: ${ARTEX_EXO_ARGS:-}
       # Noise profile for target requests: off (default) | quiet | balanced | aggressive.
       ARTEX_NOISE_PROFILE: ${ARTEX_NOISE_PROFILE:-}
       ARTEX_TARGET_USER_AGENT: ${ARTEX_TARGET_USER_AGENT:-}

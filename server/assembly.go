@@ -333,7 +333,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				out = append(out, t)
 				continue
 			}
-			if !row.Enabled || !contains(row.Agents, agentKey) {
+			if !toolAllowed(row, agentKey) {
 				continue // disabled globally or not bound to this agent → drop
 			}
 			out = append(out, resolve(t, row))
@@ -349,7 +349,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				inList[t.Name()] = true
 			}
 			for _, row := range rows {
-				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
+				if row.Kind == "shell" || !toolAllowed(row, agentKey) || inList[row.Key] {
 					continue
 				}
 				inst, ok := domainReg[row.Key]
@@ -364,7 +364,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// installed. Collect the ones bound to this agent and append to Bash's description.
 		var shellHints []string
 		for _, row := range rows {
-			if row.Kind == "shell" && row.Enabled && contains(row.Agents, agentKey) {
+			if row.Kind == "shell" && toolAllowed(row, agentKey) {
 				shellHints = append(shellHints, "- "+row.Key+": "+row.Description)
 			}
 		}
@@ -408,10 +408,46 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		}
 		return out
 	})
+	// Agent-run tool filter: the SAME tools-table enable/binding drop ToolResolve
+	// applies above, but for the worker/planner kit served to exo over the
+	// /mcp/runs/{id} endpoint. A tool an operator disables globally or unbinds from
+	// the role is dropped, so it is hidden from tools/list and refused on call there
+	// too. Unlike ToolResolve it does NOT re-decorate description/schema from the DB
+	// (the kit keeps serving the trimmed code schemas) and does not inject domain
+	// tools or shell hints — it only removes. Tools with no tools-table row (the SDK
+	// default tools, MCP/skill/host tools) pass through untouched.
+	agent.SetRunToolFilter(func(agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+		rows, err := pg.ListTools()
+		if err != nil {
+			log.Printf("[tools] agent-run filter: tools table unreadable, serving code defaults: %v", err)
+			return tools
+		}
+		byKey := make(map[string]*db.Tool, len(rows))
+		for _, t := range rows {
+			byKey[t.Key] = t
+		}
+		out := tools[:0:0]
+		for _, t := range tools {
+			if row, known := byKey[t.Name()]; known && !toolAllowed(row, agentKey) {
+				continue // disabled globally or unbound from this agent → drop
+			}
+			out = append(out, t)
+		}
+		return out
+	})
 }
 
 func contains(ss []string, v string) bool {
 	return slices.Contains(ss, v)
+}
+
+// toolAllowed reports whether a seeded built-in tool is available to agentKey:
+// enabled globally and bound to the agent in the tools table. Shared by
+// ToolResolve (the in-process agents) and the agent-run tool filter (the exo
+// worker/planner kit over MCP), so a disabled or unbound tool is dropped by the
+// one same rule in both.
+func toolAllowed(row *db.Tool, agentKey string) bool {
+	return row.Enabled && contains(row.Agents, agentKey)
 }
 
 // buildDomainReg builds a name→CoreTool registry from a server-level ToolSet

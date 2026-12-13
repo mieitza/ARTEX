@@ -332,3 +332,54 @@ func TestPlanningProviderHardExhaustedRefusesBeforeTransport(t *testing.T) {
 		t.Fatalf("hard-exhausted provider still invoked inner transport: calls=%d, want 1", inner.calls)
 	}
 }
+
+// RecordRun meters a finished external (exo) run in one shot: its total token
+// usage and the real turn count (not Record's implicit +1 per call). The task
+// ledger's remaining drops by exactly the tokens and turns recorded.
+func TestIntentMeterRecordRun(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(1_000_000, 1000), NewBudget(0, 0))
+	m := l.StartIntent()
+	before := m.Remaining()
+	m.RecordRun(llm.Usage{InputTokens: 1000, OutputTokens: 50}, 5)
+	after := m.Remaining()
+	if before.Tokens-after.Tokens != 1050 {
+		t.Errorf("tokens delta = %d, want 1050", before.Tokens-after.Tokens)
+	}
+	if before.Turns-after.Turns != 5 {
+		t.Errorf("turns delta = %d, want 5 (exo's real turn count, not +1)", before.Turns-after.Turns)
+	}
+}
+
+func TestPlannerMeterRecordRun(t *testing.T) {
+	l := NewBudgetLedger(NewBudget(1_000_000, 1000), NewBudget(0, 0))
+	m := l.StartPlannerRound(false)
+	before := m.Remaining()
+	m.RecordRun(llm.Usage{InputTokens: 2000, OutputTokens: 100}, 7)
+	after := m.Remaining()
+	if before.Tokens-after.Tokens != 2100 {
+		t.Errorf("tokens delta = %d, want 2100", before.Tokens-after.Tokens)
+	}
+	if before.Turns-after.Turns != 7 {
+		t.Errorf("turns delta = %d, want 7", before.Turns-after.Turns)
+	}
+}
+
+// PlannerRoundTurnCap clamps the configured per-round cap down to the task's
+// remaining turn budget, so an exo planning round cannot exceed what the budget
+// allows. With no budget it returns the configured cap unchanged.
+func TestPlannerRoundTurnCapClampsToBudget(t *testing.T) {
+	if got := PlannerRoundTurnCap(context.Background(), 30); got != 30 {
+		t.Errorf("no budget: got %d, want 30", got)
+	}
+	l := NewBudgetLedger(NewBudget(1_000_000, 12), NewBudget(0, 0))
+	m := l.StartPlannerRound(false)
+	m.RecordRun(llm.Usage{}, 4) // 4 of 12 turns spent
+	ctx := WithBudgetRound(context.Background(), BudgetRound{Meter: m})
+	rem := int(m.Remaining().Turns)
+	if rem >= 30 || rem < 1 {
+		t.Fatalf("test setup: remaining turns %d should be in [1,30)", rem)
+	}
+	if got := PlannerRoundTurnCap(ctx, 30); got != rem {
+		t.Errorf("clamp: got %d, want remaining %d", got, rem)
+	}
+}

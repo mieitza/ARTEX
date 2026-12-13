@@ -26,7 +26,7 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 	if SandboxRequired() || !hasShellTool(opts.Tools) {
 		opts.DisableBackgroundTasks = true
 	}
-	enableAging(&opts) // after noa: aging wraps only the built-in compaction
+	enableAging(&opts)      // after noa: aging wraps only the built-in compaction
 	if opts.MaxTurns != 1 { // a one-turn session has no turn to spend on a nudge
 		opts.Hooks = withEmptyReplyNudge(opts.Hooks)
 	}
