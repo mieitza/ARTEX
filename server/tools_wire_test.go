@@ -124,7 +124,9 @@ func TestRunToolFilterWired(t *testing.T) {
 	if err != nil {
 		db.SkipPGUnavailable(t, err)
 	}
-	defer pg.Close()
+	// t.Cleanup, not defer: the catalog restore below is a Cleanup too and must run
+	// before the connection closes (Cleanups run last-in first-out, after defers).
+	t.Cleanup(func() { pg.Close() })
 
 	wireTools(pg, nil)
 	t.Cleanup(func() { agent.SetRunToolFilter(nil); agent.SetToolResolve(nil) })

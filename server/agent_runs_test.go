@@ -263,23 +263,24 @@ func TestAgentRunMCPEndpoint(t *testing.T) {
 			readOnly[name] = true
 		}
 	}
-	want := "get_intent_context,task_brief,network_access,Bash,Read,Grep,Glob,Write,ingest_scan_output,insert_assets,list_assets,record_fact,list_findings,report_finding,knowledge_lookup"
+	// The full worker set (Phase 4), in the Go worker's order; Ghidra drops without a sidecar.
+	want := "network_access,get_intent_context,list_findings,report_finding,record_fact,record_coverage,insert_assets,list_assets,ingest_bbot,ingest_scan_output,save_task_credential,list_task_credentials,search_all_worker_traces,get_worker_trace,node_detail,knowledge_lookup,lease_status,wait_for_lease,task_brief,Read,Write,Edit,LS,Bash,sleep"
 	if strings.Join(names, ",") != want {
 		t.Fatalf("tools/list:\n got %s\nwant %s", strings.Join(names, ","), want)
 	}
-	for _, n := range []string{"Read", "Grep", "Glob", "list_findings", "knowledge_lookup", "task_brief"} {
+	for _, n := range []string{"Read", "LS", "list_findings", "knowledge_lookup", "task_brief"} {
 		if !readOnly[n] {
 			t.Errorf("%s lacks readOnlyHint", n)
 		}
 	}
-	for _, n := range []string{"Bash", "Write", "record_fact", "report_finding", "insert_assets"} {
+	for _, n := range []string{"Bash", "Write", "Edit", "record_fact", "report_finding", "insert_assets"} {
 		if readOnly[n] {
 			t.Errorf("%s is marked read-only", n)
 		}
 	}
 
 	// A tool outside the set and an unknown tool: isError, not a JSON-RPC error.
-	for _, n := range []string{"Edit", "no_such_tool", "list_facts"} {
+	for _, n := range []string{"Grep", "Glob", "MultiEdit", "no_such_tool", "list_facts"} {
 		texts, isErr := mcpCallTool(t, url, runA.Token, n, map[string]any{})
 		if !isErr || !strings.Contains(texts[0], "unknown tool") {
 			t.Fatalf("%s: %v %v", n, texts, isErr)
@@ -306,13 +307,9 @@ func TestAgentRunMCPEndpoint(t *testing.T) {
 	if body := unframe(t, texts[0]); !strings.Contains(body, runDir) || !strings.Contains(body, "ARTEX_EXEC_TASK="+env.task.ID) {
 		t.Fatalf("Bash output %q (run dir %s)", body, runDir)
 	}
-	texts, _ = mcpCallTool(t, url, runA.Token, "Grep", map[string]any{"pattern": "agent-run-marker"})
-	if !strings.Contains(unframe(t, texts[0]), "note.txt") {
-		t.Fatalf("Grep: %v", texts)
-	}
-	texts, _ = mcpCallTool(t, url, runA.Token, "Glob", map[string]any{"pattern": "*.txt"})
-	if !strings.Contains(unframe(t, texts[0]), "note.txt") {
-		t.Fatalf("Glob: %v", texts)
+	texts, isErr = mcpCallTool(t, url, runA.Token, "LS", map[string]any{"path": runDir})
+	if isErr || !strings.Contains(unframe(t, texts[0]), "note.txt") {
+		t.Fatalf("LS: %v", texts)
 	}
 	texts, isErr = mcpCallTool(t, url, runA.Token, "get_intent_context", map[string]any{})
 	if isErr {
