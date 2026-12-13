@@ -237,6 +237,21 @@ func (m *IntentMeter) Record(u llm.Usage) {
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
 }
 
+// RecordRun meters a finished external run (exo) in one shot: the run's total
+// token usage and the number of model turns it actually took. In-process calls
+// are metered one turn at a time (Record's implicit +1); an exo run reports its
+// whole spend at the end, so the turn count comes from the run itself.
+func (m *IntentMeter) RecordRun(u llm.Usage, turns int) {
+	if m == nil || m.l == nil {
+		return
+	}
+	s := Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))}
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	m.spent = Spend{m.spent.Tokens + s.Tokens, m.spent.Turns + s.Turns}
+	m.l.spent = Spend{m.l.spent.Tokens + s.Tokens, m.l.spent.Turns + s.Turns}
+}
+
 // Remaining is the run's effective remaining budget; zero once the wrap-up started.
 func (m *IntentMeter) Remaining() Budget {
 	l := m.l
@@ -287,6 +302,19 @@ func (m *PlannerMeter) Record(u llm.Usage) {
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
+}
+
+// RecordRun meters a finished external planner round (exo) in one shot: its
+// total token usage and the model turns it actually took (see IntentMeter.RecordRun).
+func (m *PlannerMeter) RecordRun(u llm.Usage, turns int) {
+	if m == nil || m.l == nil {
+		return
+	}
+	s := Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))}
+	m.l.mu.Lock()
+	defer m.l.mu.Unlock()
+	m.spent = Spend{m.spent.Tokens + s.Tokens, m.spent.Turns + s.Turns}
+	m.l.spent = Spend{m.l.spent.Tokens + s.Tokens, m.l.spent.Turns + s.Turns}
 }
 
 // Remaining is this planner round's effective remaining budget. Normal rounds
@@ -409,9 +437,22 @@ func budgetRoundFrom(ctx context.Context) BudgetRound {
 	return r
 }
 
+// BudgetRoundFrom returns the planner round budget on ctx (zero value when none).
+// Exported so the exo planner runtime (server) can reach the round's PlannerMeter
+// to meter the round and clamp its turns like the in-process planner does.
+func BudgetRoundFrom(ctx context.Context) BudgetRound { return budgetRoundFrom(ctx) }
+
 // WithIntentMeter attaches a worker run's meter to ctx (turn clamp).
 func WithIntentMeter(ctx context.Context, m *IntentMeter) context.Context {
 	return context.WithValue(ctx, intentMeterKey{}, m)
+}
+
+// IntentMeterFrom returns the worker run meter on ctx, or nil. Exported so the
+// exo worker runtime (server) can meter a finished exo run and read the remaining
+// token budget to pass exo, the same meter the Go worker's turn clamp reads.
+func IntentMeterFrom(ctx context.Context) *IntentMeter {
+	m, _ := ctx.Value(intentMeterKey{}).(*IntentMeter)
+	return m
 }
 
 // plannerBudgetBlock is the code-owned budget text appended to the planner's
@@ -471,12 +512,21 @@ func (h plannerBudgetHooks) Stop(ctx context.Context, messages []llm.Message) (b
 // turnCap is the planner's MaxTurns for this round: its own, clamped by the
 // round's remaining turn budget (and tightly bounded on forced budget wrap-up).
 func (p *Planner) turnCap(ctx context.Context) int {
+	return PlannerRoundTurnCap(ctx, p.maxTurns)
+}
+
+// PlannerRoundTurnCap is one planner round's MaxTurns: the configured cap
+// (configured<=0 = no configured cap), clamped by the round's remaining turn
+// budget and tightly bounded on a forced budget wrap-up. Shared by the
+// in-process planner (Planner.turnCap) and the exo planner round, so a round run
+// on exo honors the task turn budget exactly as the Go planner does.
+func PlannerRoundTurnCap(ctx context.Context, configured int) int {
 	r := budgetRoundFrom(ctx)
 	if r.Meter == nil {
-		if r.WrapUp && (p.maxTurns <= 0 || BudgetWrapupMaxTurns < p.maxTurns) {
+		if r.WrapUp && (configured <= 0 || BudgetWrapupMaxTurns < configured) {
 			return BudgetWrapupMaxTurns
 		}
-		return p.maxTurns
+		return configured
 	}
 	rem := r.Meter.Remaining()
 	capTurns := rem.Turns
@@ -491,12 +541,12 @@ func (p *Planner) turnCap(ctx context.Context) int {
 		}
 	}
 	if capTurns == Unlimited {
-		return p.maxTurns
+		return configured
 	}
-	if c := int(max(capTurns, 1)); p.maxTurns <= 0 || c < p.maxTurns {
+	if c := int(max(capTurns, 1)); configured <= 0 || c < configured {
 		return c
 	}
-	return p.maxTurns
+	return configured
 }
 
 // turnCap is the worker's MaxTurns for this run: its own, clamped by the

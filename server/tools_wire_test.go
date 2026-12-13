@@ -109,6 +109,61 @@ func TestWireTools(t *testing.T) {
 	}
 }
 
+// TestRunToolFilterWired verifies the agent-run tool filter wireTools installs
+// (the worker/planner kit filter served over /mcp/runs/{id}): a tool bound+enabled
+// for the role passes, a tool not bound to the role is dropped, a tool with no
+// tools-table row (SDK default) passes through untouched, and disabling a tool in
+// the catalog drops it from the role it was bound to — the same drops ToolResolve
+// makes for the in-process agents, driven from the same tools table.
+func TestRunToolFilterWired(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	defer pg.Close()
+
+	wireTools(pg, nil)
+	t.Cleanup(func() { agent.SetRunToolFilter(nil); agent.SetToolResolve(nil) })
+
+	rf, err := pg.GetTool("record_fact")
+	if err != nil || rf == nil {
+		t.Fatalf("record_fact not seeded: %v", err)
+	}
+
+	ts := agent.NewToolSet(nil, "")
+	base := append(ts.WorkerTools(), actool.DefaultTools()...)
+	filter := agent.RunToolFilter()
+	if filter == nil {
+		t.Fatal("wireTools did not install the agent-run tool filter")
+	}
+
+	// worker: record_fact is bound → kept; Bash has no row → passes through.
+	worker := names(filter("worker", base))
+	if _, ok := worker["record_fact"]; !ok {
+		t.Error("worker run kit lost record_fact (bound+enabled)")
+	}
+	if _, ok := worker["Bash"]; !ok {
+		t.Error("worker run kit dropped Bash (no tools-table row → must pass through)")
+	}
+	// planner: not bound to record_fact → dropped, exactly as ToolResolve drops it.
+	if _, ok := names(filter("planner", base))["record_fact"]; ok {
+		t.Error("planner run kit should not serve record_fact (not bound)")
+	}
+
+	// Disable record_fact in the catalog → the worker run kit drops it too.
+	t.Cleanup(func() { _ = pg.UpdateTool(rf.Key, rf.Description, rf.Schema, mustJSON(rf.Agents), true) })
+	if err := pg.UpdateTool(rf.Key, rf.Description, rf.Schema, mustJSON([]string{"worker"}), false); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := names(filter("worker", base))["record_fact"]; ok {
+		t.Error("disabled record_fact still served over the worker run endpoint")
+	}
+}
+
 // TestHealListTaskCredentialsSchema: a list_task_credentials row seeded by an older
 // build carries "required": [""]. The startup heal drops that key, leaves the rest of
 // the row alone, changes nothing on a second run, and touches no other tool.

@@ -154,6 +154,74 @@ func TestRunToolKitCall(t *testing.T) {
 	}
 }
 
+// A tool the operator disables in the tools table (or unbinds from the role) is
+// dropped from the agent-run kit for BOTH roles, exactly as ToolResolve drops it
+// for the in-process Go agents: it is absent from the served set (tools/list) and
+// a call to it is refused (unknown tool). With no filter installed the kit serves
+// the full role base list, matching the Go agents' pre-filter base (parity).
+func TestRunToolKitDBDisableFilter(t *testing.T) {
+	t.Cleanup(func() { SetRunToolFilter(nil) })
+	drop := func(role, name string) {
+		SetRunToolFilter(func(agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+			out := tools[:0:0]
+			for _, tl := range tools {
+				if agentKey == role && tl.Name() == name {
+					continue // the operator disabled/unbound this tool for this role
+				}
+				out = append(out, tl)
+			}
+			return out
+		})
+	}
+	has := func(kit *RunToolKit, name string) bool {
+		for _, tl := range kit.Tools() {
+			if tl.Name() == name {
+				return true
+			}
+		}
+		return false
+	}
+
+	t.Run("worker", func(t *testing.T) {
+		ts := guardTaskStore(t)
+		intent := workerProjectionIntent(t, ts)
+		w := NewWorker(nil, "test-model", t.TempDir(), nil, 0, 1)
+
+		SetRunToolFilter(nil)
+		if full := w.RunToolKit(context.Background(), "worker", 1, nil, ts, intent, nil, nil); !has(full, "network_access") {
+			t.Fatal("unfiltered worker kit should serve network_access (base parity)")
+		}
+
+		drop("worker", "network_access")
+		kit := w.RunToolKit(context.Background(), "worker", 1, nil, ts, intent, nil, nil)
+		if has(kit, "network_access") {
+			t.Error("disabled tool network_access still served over the run endpoint")
+		}
+		if r := kit.Call(context.Background(), nil, "network_access", json.RawMessage(`{}`), "x"); !r.IsError || !strings.Contains(r.Texts[0], "unknown tool") {
+			t.Errorf("call to disabled tool not refused: %+v", r)
+		}
+	})
+
+	t.Run("planner", func(t *testing.T) {
+		ts := guardTaskStore(t)
+		p := NewPlanner(nil, "test-model", t.TempDir(), nil, 0, 1)
+
+		SetRunToolFilter(nil)
+		if full := p.RunToolKit(context.Background(), "planner", 1, nil, ts, nil, nil); !has(full, "add_intent") {
+			t.Fatal("unfiltered planner kit should serve add_intent (base parity)")
+		}
+
+		drop("planner", "add_intent")
+		kit := p.RunToolKit(context.Background(), "planner", 1, nil, ts, nil, nil)
+		if has(kit, "add_intent") {
+			t.Error("disabled tool add_intent still served over the run endpoint")
+		}
+		if r := kit.Call(context.Background(), nil, "add_intent", json.RawMessage(`{}`), "x"); !r.IsError || !strings.Contains(r.Texts[0], "unknown tool") {
+			t.Errorf("call to disabled tool not refused: %+v", r)
+		}
+	})
+}
+
 // The agent-run MCP endpoint (RunToolKit) and the Go worker (Worker.execute)
 // build their tools from the same workerBaseTools, so they serve the same
 // worker tool set — parity. Pin that full set: it is more than the old 15-tool

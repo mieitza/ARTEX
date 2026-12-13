@@ -91,8 +91,16 @@ the coverage tools only when coverage is on, the `ghidra_*` tools only when the 
 configured), the host extra tools (traffic/oast), and the SDK default tools **except
 `MultiEdit`, `Glob` and `Grep`** (precise edits use `Edit`, search goes through `Bash`).
 `tools/list` returns them in that build order. The Go worker and this endpoint build their
-tools from the same list, so the two stay at parity (asserted by a test). The planner and
-main-agent tool sets are a later step.
+tools from the same list, so the two stay at parity (asserted by a test). The planner tool
+set follows (see "Planner role"); the main-agent set is a later step.
+
+A tool an operator disables in ARTEX's tools table, or unbinds from the role, is dropped from
+the served set for every role (worker and planner), exactly as it is for the in-process Go
+agents: it is absent from `tools/list` and a call to it is refused (`unknown tool`). The run
+endpoint applies only this enable/binding filter — it keeps serving the code's tool
+descriptions and schemas, not any DB-overridden text — so the tool list stays at parity with
+the Go agents' after the same tools-table filter, while the served schemas stay the trimmed
+code ones.
 
 The Phase 3 pilot (2026-12) served only a 15-tool subset: `get_intent_context`, `task_brief`,
 `network_access`, `Bash` (ARTEX's sandboxed shell), `Read`, `Grep`, `Glob`, `Write` (confined
@@ -116,9 +124,10 @@ coverage-only tools when coverage is off, plus the SDK default tools), kept at p
 with the Go planner by a shared builder. `prove_goal`/goal-closing findings keep the
 server-verified bound-traffic check (the planner run wires the traffic-proof checker,
 so a goal cannot be closed without real, server-checked evidence). A per-round turn cap
-is `ARTEX_PLANNER_MAX_TURNS` (default 40 for workers via `ARTEX_EXO_MAX_TURNS`, 30 for
-planner rounds; 0 disables). Every tool runs under the same hooks, target gate, argv
-rules, provenance and untrusted-output framing as the worker.
+is `ARTEX_PLANNER_MAX_TURNS` (default 30; `0` disables), clamped to the task's remaining
+turn budget like the in-process planner; token budgets apply too (see "Run budgets").
+Every tool runs under the same hooks, target gate, argv rules, provenance and
+untrusted-output framing as the worker.
 
 The **main-agent** role stays on Go (`ARTEX_MAIN_RUNTIME` is reserved, default `go`):
 the main agent resumes a multi-turn conversation from a transcript each human turn,
@@ -132,7 +141,7 @@ which a stateless `exo -p` run cannot carry, so it is deferred to a later step.
 2. Write a private (0600) MCP config into the run's spill dir:
    `{"mcpServers":{"artex":{"type":"http","url":"http://127.0.0.1:<port>/mcp/runs/<id>","headers":{"Authorization":"Bearer <token>"},"tool_prefix":false,"use_instructions":true,"trust_read_only_hints":true,"request_timeout_ms":1800000}}}`
 3. Start `ARTEX_EXO_BIN` (default `exo`) as the executor uid, cwd = run dir, with
-   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <N>] --max-duration <seconds>`
+   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <N>] [--max-tokens-budget <T>] --max-duration <seconds>`
    (`--allowed-tools` is required: exo's rules name an MCP tool by its prefixed name even with `tool_prefix: false`, and `dont-ask` denies every non-read-only MCP tool without a rule.
    `--max-turns <N>` is `min(the worker turn budget, ARTEX_EXO_MAX_TURNS)`; `ARTEX_EXO_MAX_TURNS` defaults to 40 and 0 disables the cap. A capped run ends cleanly — exo reports `MaxTurns` and settles — with its facts already written.)
    plus the model settings from `ARTEX_EXO_ARGS` (split like a shell) or the task's LLM profile
@@ -140,12 +149,33 @@ which a stateless `exo -p` run cannot carry, so it is deferred to a later step.
    ARTEX's tools, served over MCP.
 4. Parse the single JSON result on stdout (`reason`, `text`, `turns`, `usage`) into the worker's
    `TerminalReason` and activity; end the run (`completed`). The exit status is ignored when a result line
-   parses. exo's CamelCase reasons map as: `Completed` -> completed; `MaxTurns`, `MaxCost`, `MaxOutputTokens` ->
-   max_turns; `Timeout` -> timeout; `PromptTooLong` -> prompt_too_long; `AbortedTools`, `AbortedStreaming`,
+   parses. exo's CamelCase reasons map as: `Completed` -> completed; `MaxTurns`, `MaxCost`, `MaxOutputTokens`,
+   `MaxTokensBudget` -> max_turns; `Timeout` -> timeout; `PromptTooLong` -> prompt_too_long; `AbortedTools`, `AbortedStreaming`,
    `Refused`, `PermissionDenied`, `InvalidOutput`, `StopHookPrevented`, `HookStopped` -> aborted_tools;
    anything else (`ModelError`) -> model_error, retried by the engine.
    exo sends one `DELETE` to the MCP URL when it exits; ARTEX answers 405 and does not end the run.
 Pause / kill / deadline: the engine cancels exo (SIGTERM, then SIGKILL after 10 s) and ends the run.
+
+## Run budgets (token / turn)
+
+ARTEX's hierarchical run budgets (`agent/budget.go`, off unless an `ARTEX_*_BUDGET_*` env var is
+set) enforce on exo runs the same way they do on the Go path:
+
+- **Usage fed back to the meter.** When an exo run ends, ARTEX reads its reported `usage`
+  (`input_tokens + output_tokens`) and `turns` and records them into the active meter — the
+  worker run's intent meter or the planner round's meter — which rolls up into the task ledger.
+  So a budget sees exo's spend exactly as it sees the Go provider's; the task's forced wrap-up and
+  claim/plan gates then behave identically whichever runtime ran. (The whole exo run is recorded
+  with its real turn count, not one turn per run.)
+- **Turn cap clamped to the budget.** The `--max-turns <N>` passed to exo is clamped to the task's
+  remaining turn budget — the worker through `RunLimits`, the planner round through the same
+  `PlannerRoundTurnCap` the in-process planner uses (so a forced wrap-up round stays tightly bounded).
+- **Token budget passed to exo.** When a token budget is set, ARTEX passes the remaining token
+  budget as `--max-tokens-budget <T>` (worker: the intent meter's remaining tokens; planner: the
+  round meter's). exo settles that single run at a turn boundary once its cumulative input+output
+  tokens would exceed `T`, reporting `MaxTokensBudget` (→ ARTEX `max_turns`, a clean self-stop) with
+  its facts already written. `0` / unlimited omits the flag. This caps one run from within; the
+  fed-back usage then caps the task across runs.
 
 ## exo side
 
@@ -190,6 +220,14 @@ Config keys (per server in the `--mcp-config` file; snake_case and camelCase bot
   minutes. `--max-duration` and cancellation still end a call early (exo then sends
   `notifications/cancelled`). A loopback `url` is never sent through `HTTP(S)_PROXY`.
 - `--workflow pentest`: the prompt section `exo_core::workflow::PENTEST_PROMPT` (no hook, no scratch directory).
+- `--max-tokens-budget <T>` (env `EXO_MAX_TOKENS_BUDGET`, config `max_tokens_budget`): a cumulative
+  input+output token budget for the whole run (subagents count), independent of pricing. `0` is
+  unlimited. A model request that would take the run over `T` is not made; the run settles at that
+  turn boundary (honoring `--settle`: the tools-off conclude turn, then end) with
+  `reason: "MaxTokensBudget"`, `settled: true`, and the wrap-up answer in `text`. Distinct from
+  `--max-tokens`, which is the per-request model output cap. The estimate for the next request is the
+  largest request so far, so the run exceeds `T` by at most one request larger than every earlier one
+  (or the first request alone). ARTEX passes the remaining task/intent token budget here.
 
 What the endpoint sees from exo: `initialize` with `protocolVersion: "2025-03-26"` (so ARTEX echoes it),
 `notifications/initialized` (expects 2xx; 202 with no body is fine), then `tools/list` and `tools/call`; headers
@@ -215,7 +253,7 @@ error (bad flags, unreadable config) prints to stderr and exits non-zero with no
 | --- | --- | --- |
 | `type` | string | always `"result"` |
 | `session_id` | string | exo's session id |
-| `reason` | string | `Completed`, `ModelError`, `AbortedStreaming`, `AbortedTools`, `PromptTooLong`, `StopHookPrevented`, `HookStopped`, `MaxTurns`, `Timeout` (`--max-duration`), `MaxOutputTokens`, `MaxCost`, `PermissionDenied` (one denied resource tried too often), `InvalidOutput`, `Refused` |
+| `reason` | string | `Completed`, `ModelError`, `AbortedStreaming`, `AbortedTools`, `PromptTooLong`, `StopHookPrevented`, `HookStopped`, `MaxTurns`, `Timeout` (`--max-duration`), `MaxOutputTokens`, `MaxCost`, `MaxTokensBudget` (`--max-tokens-budget`), `PermissionDenied` (one denied resource tried too often), `InvalidOutput`, `Refused` |
 | `is_error` | bool | `reason != "Completed"` |
 | `text` | string | the final answer (or the wrap-up answer when a budget ended the run) |
 | `turns` | integer | model turns taken (the first model call is turn 1) |

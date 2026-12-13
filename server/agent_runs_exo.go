@@ -137,7 +137,7 @@ func exoTerminalReason(reason string) harness.TerminalReason {
 	switch snakeReason(reason) {
 	case "completed", "complete", "end_turn", "success", "done", "stop":
 		return harness.ReasonCompleted
-	case "max_turns", "max_cost", "max_output_tokens":
+	case "max_turns", "max_cost", "max_output_tokens", "max_tokens_budget":
 		return harness.ReasonMaxTurns
 	case "timeout", "max_duration", "deadline":
 		return harness.ReasonTimeout
@@ -187,12 +187,18 @@ func exoMCPConfig(url, token string) ([]byte, error) {
 
 // exoArgs is exo's command line after the binary. workflow is the --workflow
 // value for the role ("pentest" for a worker, "pentest-planner" for a planner).
-func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxDur time.Duration, model []string) []string {
+func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxTokensBudget int64, maxDur time.Duration, model []string) []string {
 	args := []string{"-p", prompt, "--workflow", workflow, "--mcp-config", cfgPath,
 		"--disallowed-tools", exoDisallowedTools, "--allowed-tools", exoAllowedTools,
 		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
 	if maxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(maxTurns))
+	}
+	// Cumulative input+output token budget for this run: the remaining task/intent
+	// budget, so exo settles the run when the budget would be exceeded (exo's
+	// MaxTokensBudget → ReasonMaxTurns, a clean self-stop). 0 = no cap.
+	if maxTokensBudget > 0 {
+		args = append(args, "--max-tokens-budget", strconv.FormatInt(maxTokensBudget, 10))
 	}
 	secs := int(maxDur / time.Second)
 	if secs < 1 {
@@ -200,6 +206,31 @@ func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxDur time.Duratio
 	}
 	args = append(args, "--max-duration", strconv.Itoa(secs))
 	return append(args, model...)
+}
+
+// recordExoRun folds a finished exo run's token usage and turn count into the
+// active budget meter (the worker IntentMeter or the planner round PlannerMeter),
+// so the task budget sees exo's spend the same way it sees the Go path's. No
+// budget configured → no meter on ctx → no-op.
+func recordExoRun(ctx context.Context, u exoUsage, turns int) {
+	usage := llm.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
+	if m := agent.IntentMeterFrom(ctx); m != nil {
+		m.RecordRun(usage, turns)
+		return
+	}
+	if m := agent.BudgetRoundFrom(ctx).Meter; m != nil {
+		m.RecordRun(usage, turns)
+	}
+}
+
+// exoTokenBudget is the remaining token budget to pass exo as --max-tokens-budget:
+// the meter's remaining tokens, or 0 (no cap) when there is no budget or it is
+// unlimited. rem is the active meter's Remaining().Tokens.
+func exoTokenBudget(rem int64) int64 {
+	if rem <= 0 || rem == agent.Unlimited {
+		return 0
+	}
+	return rem
 }
 
 // exoModelArgs returns exo's model arguments and environment: ARTEX_EXO_ARGS
@@ -256,6 +287,12 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	if cap := exoMaxTurns(); cap > 0 && (maxTurns <= 0 || cap < maxTurns) {
 		maxTurns = cap
 	}
+	// Token budget for this run: the intent meter's remaining tokens (0 = no cap).
+	// RunLimits already clamped the turn cap to the same meter.
+	var maxTokensBudget int64
+	if m := agent.IntentMeterFrom(ctx); m != nil {
+		maxTokensBudget = exoTokenBudget(m.Remaining().Tokens)
+	}
 	ttl := agentRunDefaultTTL
 	if maxDur > 0 {
 		ttl = maxDur + 5*time.Minute // room for exo's own wrap-up and shutdown
@@ -295,7 +332,7 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	}
 	defer os.Remove(cfgPath)
 
-	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, "pentest", maxTurns, maxDur, model)...)
+	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, "pentest", maxTurns, maxTokensBudget, maxDur, model)...)
 	cmd.Dir = rt.kit.RunDir()
 	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
 	cmd.Env = append(cmd.Env, modelEnv...)
@@ -333,6 +370,7 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
 		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
 		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
+		recordExoRun(ctx, u, res.Turns) // feed the budget meter (no budget → no-op)
 	}
 	rt.emit(act)
 	if reason == harness.ReasonModelError {
@@ -412,7 +450,13 @@ func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.Explo
 	if e.mcpBaseURL == "" {
 		return "", errors.New("planner exo runtime: the server's listen address is unknown")
 	}
-	maxTurns := plannerMaxTurns()
+	// Clamp the configured per-round turn cap to the task's remaining turn budget,
+	// exactly as the in-process planner does (Planner.turnCap).
+	maxTurns := agent.PlannerRoundTurnCap(ctx, plannerMaxTurns())
+	var maxTokensBudget int64
+	if m := agent.BudgetRoundFrom(ctx).Meter; m != nil {
+		maxTokensBudget = exoTokenBudget(m.Remaining().Tokens)
+	}
 	maxDur := 15 * time.Minute // wall-clock backstop; the turn cap bounds a round normally
 	if dl := e.taskDeadline(t); dl > 0 {
 		if rem := time.Until(time.Unix(dl, 0)); rem > time.Second && rem < maxDur {
@@ -447,7 +491,7 @@ func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.Explo
 		return fail(fmt.Errorf("write exo MCP config: %w", err))
 	}
 	defer os.Remove(cfgPath)
-	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(input, cfgPath, "pentest-planner", maxTurns, maxDur, model)...)
+	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(input, cfgPath, "pentest-planner", maxTurns, maxTokensBudget, maxDur, model)...)
 	cmd.Dir = rt.kit.RunDir()
 	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
 	cmd.Env = append(cmd.Env, modelEnv...)
@@ -480,6 +524,7 @@ func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.Explo
 	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
 		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
 		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
+		recordExoRun(ctx, u, res.Turns) // feed the planner round meter (no budget → no-op)
 	}
 	rt.emit(act)
 	if reason == harness.ReasonModelError {

@@ -58,7 +58,11 @@ func (p *Planner) RunToolKit(ctx context.Context, name string, taskID int64, as 
 	if swn := seedWriteNotifyFrom(ctx); swn != nil {
 		tsx.SetNotify(swn)
 	}
-	tools := p.plannerBaseTools(tsx)
+	// The full planner tool set (parity with planOnce), then the tools-table
+	// disable/binding filter the Go agents apply (ToolResolve): a disabled or
+	// unbound tool is dropped, so it is hidden from tools/list and refused on call.
+	// Filter by the role key "planner" (the Go planner's agentKey), not name.
+	tools := filterRunTools("planner", p.plannerBaseTools(tsx))
 	byName := make(map[string]actool.CoreTool, len(tools))
 	for _, t := range tools {
 		byName[t.Name()] = t

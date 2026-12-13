@@ -64,8 +64,13 @@ func (w *Worker) RunToolKit(ctx context.Context, name string, taskID int64, as *
 	if swn := seedWriteNotifyFrom(ctx); swn != nil {
 		tsx.SetNotify(swn)
 	}
-	// The full worker tool set, exactly as the Go worker builds it (parity).
-	tools := w.workerBaseTools(tsx)
+	// The full worker tool set, exactly as the Go worker builds it (parity), then
+	// the tools-table disable/binding filter the Go agents also apply (ToolResolve):
+	// an operator-disabled or unbound tool is dropped here too, so it is absent from
+	// tools/list and refused on call (byName below is built from the filtered list).
+	// Filter by the role key "worker" (the Go worker's agentKey), not name, which
+	// is the per-run instance label (e.g. "work#1") and never a tools-table binding.
+	tools := filterRunTools("worker", w.workerBaseTools(tsx))
 	byName := make(map[string]actool.CoreTool, len(tools))
 	for _, t := range tools {
 		byName[t.Name()] = t
