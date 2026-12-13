@@ -250,7 +250,13 @@ func (s *Server) mcpRun(w http.ResponseWriter, r *http.Request) {
 // agentRunInstructions is initialize.instructions: the untrusted-output note
 // (when the boundary is on) and the run's identity.
 func agentRunInstructions(run *db.AgentRun) string {
-	id := fmt.Sprintf("ARTEX run %s: task %d, intent %d. Call get_intent_context first.", run.ID, run.TaskID, run.IntentID)
+	var id string
+	switch run.Role {
+	case "planner":
+		id = fmt.Sprintf("ARTEX planning round %s: task %d. The prompt carries this round's situation; review it, then plan.", run.ID, run.TaskID)
+	default: // worker
+		id = fmt.Sprintf("ARTEX run %s: task %d, intent %d. Call get_intent_context first.", run.ID, run.TaskID, run.IntentID)
+	}
 	if !agent.UntrustedBoundaryEnabled() {
 		return id
 	}

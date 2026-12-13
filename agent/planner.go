@@ -58,7 +58,15 @@ type Planner struct {
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
 	todoMu sync.Mutex
 	todos  map[int64]*actool.TodoStore
+
+	// exoRunner, when set (ARTEX_PLANNER_RUNTIME=exo), runs each planning round
+	// with exo over the run endpoint instead of the in-process Norma session.
+	exoRunner ExoPlannerRunner
 }
+
+// SetExoRunner makes the planner run its rounds with exo (see ExoPlannerRunner).
+// nil (the default) keeps the in-process Go planner.
+func (p *Planner) SetExoRunner(r ExoPlannerRunner) { p.exoRunner = r }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
@@ -748,20 +756,31 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	// pause / kill / shutdown.
 	input += "\n\n" + planningRoundContract
 	var toolErrors []string
-	_, terminal, err := captureRun(ctx, opts, input,
-		func(r db.Activity) {
-			if r.Kind == "tool_result" && len(toolErrors) < 4 && (r.IsError || (r.Tool == "add_intent" && strings.Contains(r.Detail, `"errors"`))) {
-				detail := r.Summary
-				if r.Detail != "" {
-					detail = truncOutput(r.Detail, 2000)
+	var terminal harness.TerminalReason
+	if p.exoRunner != nil {
+		// Run this round with exo: the planner kit's tools (add_intent, prove_goal,
+		// …) write the graph over the run endpoint, exactly as the Go session's do.
+		// Switch tsx to the kit's so GoalMet/Reason and checkPlanningProgress below
+		// read this round's writes.
+		kit := p.RunToolKit(ctx, "planner", taskID, as, ts, nil, nil)
+		terminal, err = p.exoRunner.RunPlannerRound(ctx, taskID, ts, kit, hooks, input, emit)
+		tsx = kit.tsx
+	} else {
+		_, terminal, err = captureRun(ctx, opts, input,
+			func(r db.Activity) {
+				if r.Kind == "tool_result" && len(toolErrors) < 4 && (r.IsError || (r.Tool == "add_intent" && strings.Contains(r.Detail, `"errors"`))) {
+					detail := r.Summary
+					if r.Detail != "" {
+						detail = truncOutput(r.Detail, 2000)
+					}
+					toolErrors = append(toolErrors, r.Tool+": "+detail)
 				}
-				toolErrors = append(toolErrors, r.Tool+": "+detail)
-			}
-			if emit != nil {
-				r.Worker = "planner" // planner activity has no intent_id (it generates them)
-				emit(r)
-			}
-		})
+				if emit != nil {
+					r.Worker = "planner" // planner activity has no intent_id (it generates them)
+					emit(r)
+				}
+			})
+	}
 	if err == nil && !tsx.GoalMet && !tc.Final && !budgetRound.WrapUp && (budgetRound.Meter == nil || !budgetRound.Meter.Exhausted()) {
 		err = p.checkPlanningProgress(ctx, ts, tsx, before, terminal, observedProvider.refused.Load(), toolErrors)
 	}

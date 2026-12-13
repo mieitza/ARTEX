@@ -19,6 +19,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 )
@@ -184,9 +185,10 @@ func exoMCPConfig(url, token string) ([]byte, error) {
 	}, "", "  ")
 }
 
-// exoArgs is exo's command line after the binary.
-func exoArgs(prompt, cfgPath string, maxTurns int, maxDur time.Duration, model []string) []string {
-	args := []string{"-p", prompt, "--workflow", "pentest", "--mcp-config", cfgPath,
+// exoArgs is exo's command line after the binary. workflow is the --workflow
+// value for the role ("pentest" for a worker, "pentest-planner" for a planner).
+func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxDur time.Duration, model []string) []string {
+	args := []string{"-p", prompt, "--workflow", workflow, "--mcp-config", cfgPath,
 		"--disallowed-tools", exoDisallowedTools, "--allowed-tools", exoAllowedTools,
 		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
 	if maxTurns > 0 {
@@ -293,7 +295,7 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	}
 	defer os.Remove(cfgPath)
 
-	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, maxTurns, maxDur, model)...)
+	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, "pentest", maxTurns, maxDur, model)...)
 	cmd.Dir = rt.kit.RunDir()
 	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
 	cmd.Env = append(cmd.Env, modelEnv...)
@@ -337,6 +339,153 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 		return reason, wrote, fmt.Errorf("exo ended with %q: %s", res.Reason, firstLineOf(res.Text))
 	}
 	return reason, wrote, nil
+}
+
+// plannerRuntimeExo reports whether planning rounds run with exo
+// (ARTEX_PLANNER_RUNTIME=exo; default go).
+func plannerRuntimeExo() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("ARTEX_PLANNER_RUNTIME")), "exo")
+}
+
+// exoPlannerDefaultMaxTurns caps an exo planning round's model turns when
+// ARTEX_PLANNER_MAX_TURNS is unset. Planning rounds are short.
+const exoPlannerDefaultMaxTurns = 30
+
+// plannerMaxTurns is the configured planner round turn cap
+// (ARTEX_PLANNER_MAX_TURNS), or exoPlannerDefaultMaxTurns when unset/invalid.
+// An explicit 0 disables the cap.
+func plannerMaxTurns() int {
+	v := strings.TrimSpace(os.Getenv("ARTEX_PLANNER_MAX_TURNS"))
+	if v == "" {
+		return exoPlannerDefaultMaxTurns
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
+		return exoPlannerDefaultMaxTurns
+	}
+	return n
+}
+
+// registerAgentRunKit registers a pre-built tool kit for the MCP endpoint under
+// run, tagging emitted activity with name and no node id (planner/main runs have
+// no single intent). It mirrors openAgentRun for a role whose kit the caller
+// already built.
+func (e *Engine) registerAgentRunKit(t *Task, name string, kit *agent.RunToolKit, hooks harness.HookRunner, promptText string, emit func(db.Activity), run *db.AgentRun) *agentRunRuntime {
+	deadline := run.ExpiresAt
+	if dl := e.taskDeadline(t); dl > 0 && time.Unix(dl, 0).Before(deadline) {
+		deadline = time.Unix(dl, 0)
+	}
+	rctx, cancel := context.WithDeadline(kit.Context(), deadline)
+	rctx, trace := intercept.WithTrace(rctx, promptText, nil)
+	rt := &agentRunRuntime{
+		run:    run,
+		kit:    kit,
+		ctx:    rctx,
+		cancel: cancel,
+		hooks:  agent.SpillHooks(hooks, kit.OutputDir()),
+		emit: func(a db.Activity) {
+			if emit != nil {
+				a.Worker = name
+				emit(a)
+			}
+		},
+		trace:   trace,
+		release: make(chan struct{}),
+		closed:  make(chan struct{}),
+	}
+	e.agentRuns.Store(run.ID, rt)
+	return rt
+}
+
+// RunPlannerRound runs one planning round with exo (implements
+// agent.ExoPlannerRunner): it mints a role="planner" agent-run, serves kit over
+// its /mcp/runs/{id} endpoint under the planner's hooks (target gate, argv rules,
+// provenance, untrusted-output framing all apply), and execs exo with input as
+// the prompt and --workflow pentest-planner. The planner's decisions land as kit
+// tool calls (add_intent, prove_goal, …); the caller derives the round outcome
+// from the graph. Returns exo's terminal reason.
+func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.ExplorationStore, kit *agent.RunToolKit, hooks harness.HookRunner, input string, emit func(db.Activity)) (harness.TerminalReason, error) {
+	t, ok := e.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok {
+		return "", fmt.Errorf("planner exo run: task %d not found", taskID)
+	}
+	if e.mcpBaseURL == "" {
+		return "", errors.New("planner exo runtime: the server's listen address is unknown")
+	}
+	maxTurns := plannerMaxTurns()
+	maxDur := 15 * time.Minute // wall-clock backstop; the turn cap bounds a round normally
+	if dl := e.taskDeadline(t); dl > 0 {
+		if rem := time.Until(time.Unix(dl, 0)); rem > time.Second && rem < maxDur {
+			maxDur = rem
+		}
+	}
+	ttl := min(maxDur+5*time.Minute, agentRunMaxTTL)
+	run, token, err := e.m.pg.CreateAgentRun(ctx, taskID, ts.ID(), 0, "planner", "engine", e.agentRunExpiry(t, ttl))
+	if err != nil {
+		return "", fmt.Errorf("create planner agent run: %w", err)
+	}
+	rt := e.registerAgentRunKit(t, "planner", kit, hooks, input, emit, run)
+	finished := false
+	defer func() {
+		reason := e.closeAgentRun(rt, ctx, finished)
+		log.Printf("[agent-run %s] exo planner round of task %s ended: %s", run.ID, t.ID, reason)
+	}()
+	fail := func(err error) (harness.TerminalReason, error) {
+		rt.emit(db.Activity{Kind: "result", IsError: true, Summary: "exo planner: " + firstLineOf(err.Error()), Detail: err.Error()})
+		return "", err
+	}
+	model, modelEnv, err := e.exoModelArgs(ctx, t)
+	if err != nil {
+		return fail(err)
+	}
+	cfg, err := exoMCPConfig(e.mcpBaseURL+"/mcp/runs/"+run.ID, token)
+	if err != nil {
+		return fail(err)
+	}
+	cfgPath := filepath.Join(rt.kit.OutputDir(), "exo-mcp-"+run.ID+".json")
+	if err := writeExoConfig(cfgPath, cfg, e.killExecPriv); err != nil {
+		return fail(fmt.Errorf("write exo MCP config: %w", err))
+	}
+	defer os.Remove(cfgPath)
+	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(input, cfgPath, "pentest-planner", maxTurns, maxDur, model)...)
+	cmd.Dir = rt.kit.RunDir()
+	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
+	cmd.Env = append(cmd.Env, modelEnv...)
+	applyExecCredential(cmd, e.killExecPriv)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = exoKillGrace
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
+	rt.emit(db.Activity{Kind: "text", Summary: "exo planner started (agent run " + run.ID + ")", Detail: strings.Join(cmd.Args, " ")})
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	res, perr := parseExoResult(stdout.Bytes())
+	if perr != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if runErr != nil {
+			return fail(fmt.Errorf("exo failed: %v: %s", runErr, detail))
+		}
+		return fail(fmt.Errorf("exo: %v: %s", perr, detail))
+	}
+	finished = true
+	reason := exoTerminalReason(res.Reason)
+	act := db.Activity{Kind: "result", IsError: reason == harness.ReasonModelError, Summary: firstLineOf(res.Text), Detail: res.Text}
+	if act.Summary == "" {
+		act.Summary = "exo planner finished: " + res.Reason
+	}
+	var u exoUsage
+	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
+		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
+		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
+	}
+	rt.emit(act)
+	if reason == harness.ReasonModelError {
+		return reason, fmt.Errorf("exo planner ended with %q: %s", res.Reason, firstLineOf(res.Text))
+	}
+	return reason, nil
 }
 
 // writeExoConfig writes the config 0600, owned by the executor when exo runs

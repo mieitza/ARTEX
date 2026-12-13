@@ -5,8 +5,19 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/harness"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// ExoPlannerRunner runs one planning round with exo instead of the in-process
+// Norma session. The server implements it (mint a planner agent-run, serve kit
+// over the run's /mcp/runs/{id} endpoint, exec exo with input as the prompt and
+// --workflow pentest-planner); the planner's decisions land as kit tool calls
+// (add_intent, prove_goal, …), so the engine derives the outcome from the graph
+// afterward. nil leaves the Go planner path unchanged.
+type ExoPlannerRunner interface {
+	RunPlannerRound(ctx context.Context, taskID int64, ts *db.ExplorationStore, kit *RunToolKit, hooks harness.HookRunner, input string, emit func(db.Activity)) (harness.TerminalReason, error)
+}
 
 // RunToolKit builds the planner role's tool set for a planner agent-run, wired
 // exactly as planOnce wires its ToolSet, served to an external agent (exo) over

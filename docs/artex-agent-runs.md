@@ -1,7 +1,9 @@
 # ARTEX agent runs: contract between ARTEX and exo
 
-Status: Phase 4 of the plan "ARTEX tools in exo" (approved 2026-12-11): the worker
-role serves the full worker tool set (the Phase 3 pilot served the 15-tool subset below).
+Status: Phase 4+ of the plan "ARTEX tools in exo" (approved 2026-12-11): the worker
+role serves the full worker tool set (the Phase 3 pilot served the 15-tool subset below),
+and the planner role can run on exo too (`ARTEX_PLANNER_RUNTIME=exo`; see "Planner role").
+The main-agent role stays on Go for now (deferred; see "Planner role").
 Both repos keep an identical copy of this file. Change both together.
 
 ## Decisions (Misha, 2026-12-11)
@@ -98,6 +100,29 @@ file tools), `ingest_scan_output`, `insert_assets`, `list_assets`, `record_fact`
 `list_findings`, `report_finding`, `knowledge_lookup`. Every tool — pilot or full set — is
 served under the same rules (hooks, target gate, argv rules, provenance, untrusted-output
 framing).
+
+## Planner role (main: deferred)
+
+The planner role also runs on exo. `ARTEX_PLANNER_RUNTIME=exo` (default `go`) makes
+each planning round run as `exo --workflow pentest-planner` over a `role="planner"`
+agent-run instead of the in-process Go planner session. The round's situational text
+(just-finished intents, graph overview, goals, operator signals) is the exo `-p`
+prompt; the planner's decisions land as MCP tool calls (`add_intent`, `prove_goal`,
+`goal_met`, `record_fact`, `report_finding`, `steer_work`, `kill_work`, …) and the
+engine derives the round's outcome from the graph afterward. The planner run has no
+single intent: its owner is the task origin fact, its run id carries no `get_intent_context`
+instruction, and its tool set is the full planner set (`PlannerTools` minus the
+coverage-only tools when coverage is off, plus the SDK default tools), kept at parity
+with the Go planner by a shared builder. `prove_goal`/goal-closing findings keep the
+server-verified bound-traffic check (the planner run wires the traffic-proof checker,
+so a goal cannot be closed without real, server-checked evidence). A per-round turn cap
+is `ARTEX_PLANNER_MAX_TURNS` (default 40 for workers via `ARTEX_EXO_MAX_TURNS`, 30 for
+planner rounds; 0 disables). Every tool runs under the same hooks, target gate, argv
+rules, provenance and untrusted-output framing as the worker.
+
+The **main-agent** role stays on Go (`ARTEX_MAIN_RUNTIME` is reserved, default `go`):
+the main agent resumes a multi-turn conversation from a transcript each human turn,
+which a stateless `exo -p` run cannot carry, so it is deferred to a later step.
 
 ## Engine runtime `exo`
 
