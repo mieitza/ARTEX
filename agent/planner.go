@@ -616,7 +616,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	}
 	// Domain tools + the basic default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash).
 	// When the asset-coverage feature is off, drop add_task_scope/list_untested_assets (not in the prompt).
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools(p.workDir)...)
+	// plannerBaseTools is shared with the agent-run MCP endpoint (planner RunToolKit).
+	base := p.plannerBaseTools(tsx)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(WithToolQuery(ctx, plannerToolQuery(goal, triggers)), "planner", base)
 	defer cleanup()
@@ -765,4 +766,18 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		err = p.checkPlanningProgress(ctx, ts, tsx, before, terminal, observedProvider.refused.Load(), toolErrors)
 	}
 	return tsx.GoalMet, tsx.Reason, err
+}
+
+// plannerBaseTools is the planner role's deterministic tool list: the planner
+// domain tools (coverage tools dropped when coverage is off) plus the SDK
+// default tools (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash). Both the Go
+// planner (planOnce) and the agent-run MCP endpoint (a planner RunToolKit)
+// build from this, so the two stay at parity (see TestPlannerToolSetParity).
+// WebFetch is layered on top in both paths. tsx must have its coverage flag set.
+func (p *Planner) plannerBaseTools(tsx *ToolSet) []actool.CoreTool {
+	base := tsx.DropCoverageTools(tsx.PlannerTools())
+	out := make([]actool.CoreTool, 0, len(base)+8)
+	out = append(out, base...)
+	out = append(out, defaultTools(p.workDir)...)
+	return out
 }

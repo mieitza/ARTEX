@@ -189,3 +189,32 @@ func TestWorkerToolSetParity(t *testing.T) {
 		}
 	}
 }
+
+// Same parity contract for the planner role: the Go planner (planOnce) and the
+// planner agent-run RunToolKit both build from plannerBaseTools, so a drift at
+// either call site fails here. The planner set carries the planning/goal tools
+// (add_intent, prove_goal, goal_met, upsert_hypothesis, …) and, unlike the
+// worker, keeps the full default tool set (including Glob/Grep/MultiEdit).
+func TestPlannerToolSetParity(t *testing.T) {
+	p := NewPlanner(nil, "test-model", t.TempDir(), nil, 0, 1)
+	tsx := NewToolSet(nil, "planner")
+	tsx.SetCoverageEnabled(true) // keep the coverage-only planner tools
+	got := p.plannerBaseTools(tsx)
+	have := make(map[string]bool, len(got))
+	for _, tl := range got {
+		have[tl.Name()] = true
+	}
+	if len(got) <= 20 {
+		t.Fatalf("expected the full planner tool set (>20 tools), got %d", len(got))
+	}
+	for _, want := range []string{
+		"network_access", "graph_overview", "list_findings", "list_facts", "node_detail",
+		"add_intent", "prove_goal", "goal_met", "upsert_hypothesis", "report_finding",
+		"list_companies", "add_task_scope", "list_untested_assets",
+		"Bash", "Read", "Write", "Edit",
+	} {
+		if !have[want] {
+			t.Errorf("planner tool set is missing %q", want)
+		}
+	}
+}
