@@ -26,6 +26,7 @@ func newSession(opts agentcore.Options) *agentcore.Session {
 	if SandboxRequired() || !hasShellTool(opts.Tools) {
 		opts.DisableBackgroundTasks = true
 	}
+	enableAging(&opts) // after noa: aging wraps only the built-in compaction
 	return agentcore.NewSession(opts)
 }
 
