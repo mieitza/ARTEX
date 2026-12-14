@@ -757,24 +757,43 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 	input += "\n\n" + planningRoundContract
 	var toolErrors []string
 	var terminal harness.TerminalReason
+	var errMu sync.Mutex // exo's tool calls arrive on HTTP handler goroutines
+	noteToolError := func(r db.Activity) {
+		if r.Kind == "tool_result" && (r.IsError || (r.Tool == "add_intent" && strings.Contains(r.Detail, `"errors"`))) {
+			errMu.Lock()
+			defer errMu.Unlock()
+			if len(toolErrors) >= 4 {
+				return
+			}
+			detail := r.Summary
+			if r.Detail != "" {
+				detail = truncOutput(r.Detail, 2000)
+			}
+			toolErrors = append(toolErrors, r.Tool+": "+detail)
+		}
+	}
 	if p.exoRunner != nil {
 		// Run this round with exo: the planner kit's tools (add_intent, prove_goal,
 		// …) write the graph over the run endpoint, exactly as the Go session's do.
 		// Switch tsx to the kit's so GoalMet/Reason and checkPlanningProgress below
-		// read this round's writes.
+		// read this round's writes. The round's budget rules (no add_intent in a
+		// forced wrap-up round, only goal judgment once the round's budget is
+		// spent) wrap the hooks exactly as they wrap the Go session's; spill hooks
+		// are added by the runner for its own output dir. Tool failures feed the
+		// planning-progress check like the Go session's.
 		kit := p.RunToolKit(ctx, "planner", taskID, as, ts, nil, nil)
-		terminal, err = p.exoRunner.RunPlannerRound(ctx, taskID, ts, kit, hooks, input, emit)
+		exoEmit := func(r db.Activity) {
+			noteToolError(r)
+			if emit != nil {
+				emit(r)
+			}
+		}
+		terminal, err = p.exoRunner.RunPlannerRound(ctx, taskID, ts, kit, wrapPlannerBudgetHooks(hooks, budgetRound), input, exoEmit)
 		tsx = kit.tsx
 	} else {
 		_, terminal, err = captureRun(ctx, opts, input,
 			func(r db.Activity) {
-				if r.Kind == "tool_result" && len(toolErrors) < 4 && (r.IsError || (r.Tool == "add_intent" && strings.Contains(r.Detail, `"errors"`))) {
-					detail := r.Summary
-					if r.Detail != "" {
-						detail = truncOutput(r.Detail, 2000)
-					}
-					toolErrors = append(toolErrors, r.Tool+": "+detail)
-				}
+				noteToolError(r)
 				if emit != nil {
 					r.Worker = "planner" // planner activity has no intent_id (it generates them)
 					emit(r)

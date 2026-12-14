@@ -9,11 +9,9 @@ import (
 	"log"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -185,12 +183,13 @@ func exoMCPConfig(url, token string) ([]byte, error) {
 	}, "", "  ")
 }
 
-// exoArgs is exo's command line after the binary. workflow is the --workflow
+// exoArgs is exo's command line after the binary. The output format is
+// stream-json so the engine meters usage turn by turn (agent_runs_exo_stream.go). workflow is the --workflow
 // value for the role ("pentest" for a worker, "pentest-planner" for a planner).
 func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxTokensBudget int64, maxDur time.Duration, model []string) []string {
 	args := []string{"-p", prompt, "--workflow", workflow, "--mcp-config", cfgPath,
 		"--disallowed-tools", exoDisallowedTools, "--allowed-tools", exoAllowedTools,
-		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
+		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "stream-json"}
 	if maxTurns > 0 {
 		args = append(args, "--max-turns", strconv.Itoa(maxTurns))
 	}
@@ -208,21 +207,6 @@ func exoArgs(prompt, cfgPath, workflow string, maxTurns int, maxTokensBudget int
 	return append(args, model...)
 }
 
-// recordExoRun folds a finished exo run's token usage and turn count into the
-// active budget meter (the worker IntentMeter or the planner round PlannerMeter),
-// so the task budget sees exo's spend the same way it sees the Go path's. No
-// budget configured → no meter on ctx → no-op.
-func recordExoRun(ctx context.Context, u exoUsage, turns int) {
-	usage := llm.Usage{InputTokens: u.InputTokens, OutputTokens: u.OutputTokens}
-	if m := agent.IntentMeterFrom(ctx); m != nil {
-		m.RecordRun(usage, turns)
-		return
-	}
-	if m := agent.BudgetRoundFrom(ctx).Meter; m != nil {
-		m.RecordRun(usage, turns)
-	}
-}
-
 // exoTokenBudget is the remaining token budget to pass exo as --max-tokens-budget:
 // the meter's remaining tokens, or 0 (no cap) when there is no budget or it is
 // unlimited. rem is the active meter's Remaining().Tokens.
@@ -236,7 +220,7 @@ func exoTokenBudget(rem int64) int64 {
 // exoModelArgs returns exo's model arguments and environment: ARTEX_EXO_ARGS
 // when set (split like a shell; the key is then exo's own business), else
 // the task's resolved LLM profile.
-func (e *Engine) exoModelArgs(ctx context.Context, t *Task) ([]string, []string, error) {
+func (e *Engine) exoModelArgs(ctx context.Context, t *Task, role string) ([]string, []string, error) {
 	if raw := strings.TrimSpace(os.Getenv("ARTEX_EXO_ARGS")); raw != "" {
 		args, err := splitShellWords(raw)
 		if err != nil {
@@ -247,7 +231,7 @@ func (e *Engine) exoModelArgs(ctx context.Context, t *Task) ([]string, []string,
 	if e.exoModel == nil {
 		return nil, nil, nil
 	}
-	args, env := e.exoModel(ctx, t)
+	args, env := e.exoModel(ctx, t, role)
 	return args, env, nil
 }
 
@@ -268,6 +252,16 @@ func exoModelFromConfig(cfg agent.Config) (args, env []string) {
 	}
 	if cfg.Model != "" {
 		args = append(args, "--model", cfg.Model)
+	}
+	// The profile's output cap and context window, as the Go agents use them:
+	// reasoning models spend their thinking from the output cap, and the window
+	// sizes exo's compaction. Unset leaves exo's own defaults (no cap sent; the
+	// window from exo's model table or the server's /models listing).
+	if cfg.MaxTokens > 0 {
+		args = append(args, "--max-tokens", strconv.Itoa(cfg.MaxTokens))
+	}
+	if cfg.ContextWindowK > 0 {
+		args = append(args, "--context-window", strconv.Itoa(cfg.ContextWindowK*1000))
 	}
 	if cfg.APIKey != "" {
 		if cfg.Format == llm.FormatAnthropic {
@@ -318,7 +312,7 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	if e.mcpBaseURL == "" {
 		return fail(errors.New("exo runtime: the server's listen address is unknown"))
 	}
-	model, modelEnv, err := e.exoModelArgs(ctx, t)
+	model, modelEnv, err := e.exoModelArgs(ctx, t, "worker")
 	if err != nil {
 		return fail(err)
 	}
@@ -332,51 +326,43 @@ func (e *Engine) executeExo(ctx context.Context, t *Task, name string, worker *a
 	}
 	defer os.Remove(cfgPath)
 
-	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(agent.IntentPromptText(intent), cfgPath, "pentest", maxTurns, maxTokensBudget, maxDur, model)...)
-	cmd.Dir = rt.kit.RunDir()
-	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
-	cmd.Env = append(cmd.Env, modelEnv...)
-	applyExecCredential(cmd, e.killExecPriv)
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = exoKillGrace
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
-	rt.emit(db.Activity{Kind: "text", Summary: "exo started (agent run " + run.ID + ")", Detail: strings.Join(cmd.Args, " ")})
-	runErr := cmd.Run()
+	r := e.runExoProcess(ctx, t, rt, taskID, "worker", exoArgs(agent.IntentPromptText(intent), cfgPath, "pentest", maxTurns, maxTokensBudget, maxDur, model), modelEnv)
 	wrote := rt.kit.Writes()
 	if ctx.Err() != nil {
 		return "", wrote, ctx.Err() // pause / kill / delete / shutdown: runIntent settles it
 	}
 	if rt.released() {
-		r, err := agentRunOutcome(wrote)
-		return r, wrote, err
+		reason, err := agentRunOutcome(wrote)
+		return reason, wrote, err
 	}
-	res, perr := parseExoResult(stdout.Bytes())
-	if perr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if runErr != nil {
-			return fail(fmt.Errorf("exo failed: %v: %s", runErr, detail))
+	if r.result == nil {
+		err := exoNoResultError(r)
+		rt.emit(db.Activity{Kind: "result", IsError: true, Summary: "exo: " + firstLineOf(err.Error()), Detail: err.Error()})
+		if exoProcessRan(r.runErr) {
+			// exo ran and ended without a result: it crashed, was killed by the
+			// system or hit the run's expiry mid-turn. Report a model error so
+			// runIntent's model-error retry policy applies, as it does to a Go
+			// worker whose provider failed; the spend is already metered.
+			return harness.ReasonModelError, wrote, err
 		}
-		return fail(fmt.Errorf("exo: %v: %s", perr, detail))
+		return "", wrote, err
 	}
 	finished = true
+	res := r.result
 	reason := exoTerminalReason(res.Reason)
-	act := db.Activity{Kind: "result", IsError: reason == harness.ReasonModelError, Summary: firstLineOf(res.Text), Detail: res.Text}
-	if act.Summary == "" {
-		act.Summary = "exo finished: " + res.Reason
-	}
-	var u exoUsage
-	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
-		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
-		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
-		recordExoRun(ctx, u, res.Turns) // feed the budget meter (no budget → no-op)
-	}
-	rt.emit(act)
+	rt.emit(exoResultActivity(res, "exo", reason == harness.ReasonModelError))
 	if reason == harness.ReasonModelError {
 		return reason, wrote, fmt.Errorf("exo ended with %q: %s", res.Reason, firstLineOf(res.Text))
 	}
 	return reason, wrote, nil
+}
+
+// exoNoResultError describes an exo run that printed no result.
+func exoNoResultError(r exoRun) error {
+	if r.runErr != nil {
+		return fmt.Errorf("exo failed: %v: %s", r.runErr, r.stderr)
+	}
+	return fmt.Errorf("exo: printed no JSON result: %s", r.stderr)
 }
 
 // plannerRuntimeExo reports whether planning rounds run with exo
@@ -478,7 +464,7 @@ func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.Explo
 		rt.emit(db.Activity{Kind: "result", IsError: true, Summary: "exo planner: " + firstLineOf(err.Error()), Detail: err.Error()})
 		return "", err
 	}
-	model, modelEnv, err := e.exoModelArgs(ctx, t)
+	model, modelEnv, err := e.exoModelArgs(ctx, t, "planner")
 	if err != nil {
 		return fail(err)
 	}
@@ -491,42 +477,20 @@ func (e *Engine) RunPlannerRound(ctx context.Context, taskID int64, ts *db.Explo
 		return fail(fmt.Errorf("write exo MCP config: %w", err))
 	}
 	defer os.Remove(cfgPath)
-	cmd := exec.CommandContext(rt.ctx, exoBinary(), exoArgs(input, cfgPath, "pentest-planner", maxTurns, maxTokensBudget, maxDur, model)...)
-	cmd.Dir = rt.kit.RunDir()
-	cmd.Env = append(agentProcessEnv(e.killExecPriv), agent.ExecTaskEnv+"="+strconv.FormatInt(taskID, 10))
-	cmd.Env = append(cmd.Env, modelEnv...)
-	applyExecCredential(cmd, e.killExecPriv)
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = exoKillGrace
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &limitedBuffer{buf: &stderr, max: 64 << 10}
-	rt.emit(db.Activity{Kind: "text", Summary: "exo planner started (agent run " + run.ID + ")", Detail: strings.Join(cmd.Args, " ")})
-	runErr := cmd.Run()
+	r := e.runExoProcess(ctx, t, rt, taskID, "planner", exoArgs(input, cfgPath, "pentest-planner", maxTurns, maxTokensBudget, maxDur, model), modelEnv)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	res, perr := parseExoResult(stdout.Bytes())
-	if perr != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if runErr != nil {
-			return fail(fmt.Errorf("exo failed: %v: %s", runErr, detail))
+	if r.result == nil {
+		if rt.released() {
+			return "", errors.New("exo planner round ended: its agent run was deleted")
 		}
-		return fail(fmt.Errorf("exo: %v: %s", perr, detail))
+		return fail(exoNoResultError(r))
 	}
 	finished = true
+	res := r.result
 	reason := exoTerminalReason(res.Reason)
-	act := db.Activity{Kind: "result", IsError: reason == harness.ReasonModelError, Summary: firstLineOf(res.Text), Detail: res.Text}
-	if act.Summary == "" {
-		act.Summary = "exo planner finished: " + res.Reason
-	}
-	var u exoUsage
-	if len(res.Usage) > 0 && json.Unmarshal(res.Usage, &u) == nil {
-		cr, cw := max(u.CacheReadTokens, u.CacheReadInputTokens), max(u.CacheWriteTokens, u.CacheCreationTokens, u.CacheCreationInputTokens)
-		act.InputTokens, act.OutputTokens, act.CacheReadTokens, act.CacheWriteTokens = &u.InputTokens, &u.OutputTokens, &cr, &cw
-		recordExoRun(ctx, u, res.Turns) // feed the planner round meter (no budget → no-op)
-	}
-	rt.emit(act)
+	rt.emit(exoResultActivity(res, "exo planner", reason == harness.ReasonModelError))
 	if reason == harness.ReasonModelError {
 		return reason, fmt.Errorf("exo planner ended with %q: %s", res.Reason, firstLineOf(res.Text))
 	}
@@ -642,11 +606,15 @@ func WithListenAddr(addr string) Option {
 	return func(s *Server) { s.listenAddr = addr }
 }
 
-// exoModelForTask resolves the LLM profile a Go worker of t would use (the
-// worker's agent binding, else the run's rotation pin or the task chain's
-// active profile, else the global provider) into exo's model arguments.
-func (s *Server) exoModelForTask(ctx context.Context, t *Task) (args, env []string) {
-	if _, cfg, _, ok := s.agentBindingProvider("worker"); ok {
+// exoModelForTask resolves the LLM profile the Go agent of role ("worker" or
+// "planner") would use for t (the role's agent binding, else the run's
+// rotation pin or the task chain's active profile, else the global provider)
+// into exo's model arguments. A planner bound to its own model keeps it on exo.
+func (s *Server) exoModelForTask(ctx context.Context, t *Task, role string) (args, env []string) {
+	if role == "" {
+		role = "worker"
+	}
+	if _, cfg, _, ok := s.agentBindingProvider(role); ok {
 		return exoModelFromConfig(cfg)
 	}
 	state := t.llmStateSnapshot()

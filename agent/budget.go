@@ -242,10 +242,18 @@ func (m *IntentMeter) Record(u llm.Usage) {
 // are metered one turn at a time (Record's implicit +1); an exo run reports its
 // whole spend at the end, so the turn count comes from the run itself.
 func (m *IntentMeter) RecordRun(u llm.Usage, turns int) {
-	if m == nil || m.l == nil {
+	m.RecordSpend(Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))})
+}
+
+// RecordSpend meters an exact spend into the run and the task: an external run
+// (exo) reports its usage as it goes, one cumulative total per model turn, and
+// the caller passes each delta here so the task ledger sees in-flight spend.
+// Unlike Record it adds exactly s.Turns (0 is allowed).
+func (m *IntentMeter) RecordSpend(s Spend) {
+	if m == nil || m.l == nil || (s.Tokens <= 0 && s.Turns <= 0) {
 		return
 	}
-	s := Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))}
+	s = Spend{max(s.Tokens, 0), max(s.Turns, 0)}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent = Spend{m.spent.Tokens + s.Tokens, m.spent.Turns + s.Turns}
@@ -307,10 +315,16 @@ func (m *PlannerMeter) Record(u llm.Usage) {
 // RecordRun meters a finished external planner round (exo) in one shot: its
 // total token usage and the model turns it actually took (see IntentMeter.RecordRun).
 func (m *PlannerMeter) RecordRun(u llm.Usage, turns int) {
-	if m == nil || m.l == nil {
+	m.RecordSpend(Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))})
+}
+
+// RecordSpend meters an exact spend into this round and the task ledger (see
+// IntentMeter.RecordSpend).
+func (m *PlannerMeter) RecordSpend(s Spend) {
+	if m == nil || m.l == nil || (s.Tokens <= 0 && s.Turns <= 0) {
 		return
 	}
-	s := Spend{int64(u.InputTokens + u.OutputTokens), int64(max(turns, 1))}
+	s = Spend{max(s.Tokens, 0), max(s.Turns, 0)}
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent = Spend{m.spent.Tokens + s.Tokens, m.spent.Turns + s.Turns}

@@ -121,8 +121,8 @@ type Engine struct {
 	agentRuns    sync.Map // run id -> *agentRunRuntime, live agent runs (agent_runs.go)
 	operatorRuns sync.Map // intent id -> *operatorRun, operator runs about to start
 	// exoModel resolves exo's model arguments and environment for a task's
-	// worker (the task's LLM profile); set by the server.
-	exoModel func(ctx context.Context, t *Task) (args, env []string)
+	// agent of a role ("worker" or "planner"); set by the server.
+	exoModel func(ctx context.Context, t *Task, role string) (args, env []string)
 	// mcpBaseURL is the loopback base URL exo reaches the MCP endpoint at.
 	mcpBaseURL string
 
