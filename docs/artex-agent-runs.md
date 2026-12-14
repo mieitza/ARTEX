@@ -141,15 +141,21 @@ which a stateless `exo -p` run cannot carry, so it is deferred to a later step.
 2. Write a private (0600) MCP config into the run's spill dir:
    `{"mcpServers":{"artex":{"type":"http","url":"http://127.0.0.1:<port>/mcp/runs/<id>","headers":{"Authorization":"Bearer <token>"},"tool_prefix":false,"use_instructions":true,"trust_read_only_hints":true,"request_timeout_ms":1800000}}}`
 3. Start `ARTEX_EXO_BIN` (default `exo`) as the executor uid, cwd = run dir, with
-   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format json [--max-turns <N>] [--max-tokens-budget <T>] --max-duration <seconds>`
+   `-p <intent task text> --workflow pentest --mcp-config <file> --disallowed-tools Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep --allowed-tools 'mcp__artex__*' --permission-mode dont-ask --no-memory --output-format stream-json [--max-turns <N>] [--max-tokens-budget <T>] --max-duration <seconds>`
    (`--allowed-tools` is required: exo's rules name an MCP tool by its prefixed name even with `tool_prefix: false`, and `dont-ask` denies every non-read-only MCP tool without a rule.
    `--max-turns <N>` is `min(the worker turn budget, ARTEX_EXO_MAX_TURNS)`; `ARTEX_EXO_MAX_TURNS` defaults to 40 and 0 disables the cap. A capped run ends cleanly — exo reports `MaxTurns` and settles — with its facts already written.)
    plus the model settings from `ARTEX_EXO_ARGS` (split like a shell) or the task's LLM profile
-   (`--provider anthropic|openai|openai-responses` from the profile format, Ollama as `openai`; `--base-url`, `--model`; the key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in exo's environment). The built-in names `Bash`, `Read` … are then
+   (`--provider anthropic|openai|openai-responses` from the profile format, Ollama as `openai`; `--base-url`, `--model`;
+   `--max-tokens` and `--context-window` (K x 1000) when the profile sets them; the key in `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in exo's environment).
+   A planner round resolves the planner's profile (its agent binding first), a worker run the worker's. The built-in names `Bash`, `Read` … are then
    ARTEX's tools, served over MCP.
-4. Parse the single JSON result on stdout (`reason`, `text`, `turns`, `usage`) into the worker's
-   `TerminalReason` and activity; end the run (`completed`). The exit status is ignored when a result line
-   parses. exo's CamelCase reasons map as: `Completed` -> completed; `MaxTurns`, `MaxCost`, `MaxOutputTokens`,
+4. Read stdout line by line (stream-json, one event per line; a line over 8 MiB is skipped). Each
+   `{"type":"usage","usage":{…}}` event (exo's cumulative usage after a model turn) is metered at once (see
+   Run budgets). The last `result` object (`reason`, `text`, `turns`, `usage`; the plain `json` format's single
+   object is read the same way) becomes the worker's `TerminalReason` and activity; end the run (`completed`).
+   The exit status is ignored when a result line parses. An exo that ran and exited (or was killed) without a
+   result reports model_error, so the engine's model-error retry policy reruns the intent; an exo that could
+   not start (missing binary) fails the run without retries. exo's CamelCase reasons map as: `Completed` -> completed; `MaxTurns`, `MaxCost`, `MaxOutputTokens`,
    `MaxTokensBudget` -> max_turns; `Timeout` -> timeout; `PromptTooLong` -> prompt_too_long; `AbortedTools`, `AbortedStreaming`,
    `Refused`, `PermissionDenied`, `InvalidOutput`, `StopHookPrevented`, `HookStopped` -> aborted_tools;
    anything else (`ModelError`) -> model_error, retried by the engine.
@@ -161,12 +167,16 @@ Pause / kill / deadline: the engine cancels exo (SIGTERM, then SIGKILL after 10 
 ARTEX's hierarchical run budgets (`agent/budget.go`, off unless an `ARTEX_*_BUDGET_*` env var is
 set) enforce on exo runs the same way they do on the Go path:
 
-- **Usage fed back to the meter.** When an exo run ends, ARTEX reads its reported `usage`
-  (`input_tokens + output_tokens`) and `turns` and records them into the active meter — the
-  worker run's intent meter or the planner round's meter — which rolls up into the task ledger.
-  So a budget sees exo's spend exactly as it sees the Go provider's; the task's forced wrap-up and
-  claim/plan gates then behave identically whichever runtime ran. (The whole exo run is recorded
-  with its real turn count, not one turn per run.)
+- **Usage metered live.** Every stream-json `usage` event is metered as it arrives: the delta from
+  the previous cumulative reading (`input_tokens + output_tokens`, one turn) goes into the active
+  meter — the worker run's intent meter or the planner round's meter — which rolls up into the task
+  ledger, and into one `llm_usage` row (`worker` = `worker` or `planner`, `profile_name` = `exo`,
+  the `--model` value). When the result arrives, whatever the stream did not report (tokens or turns)
+  is metered from it; a run that streamed nothing counts at least one turn. So the dispatch and plan
+  gates, other runs' remaining budget and the worker tool hook's exhausted check (which refuses all but
+  the write-back tools) see an exo run's spend while it runs, as they see the Go provider's; the spend
+  of a run that is killed or crashes stays metered; and the task's spend is restored from `llm_usage`
+  after a restart.
 - **Turn cap clamped to the budget.** The `--max-turns <N>` passed to exo is clamped to the task's
   remaining turn budget — the worker through `RunLimits`, the planner round through the same
   `PlannerRoundTurnCap` the in-process planner uses (so a forced wrap-up round stays tightly bounded).
@@ -175,7 +185,11 @@ set) enforce on exo runs the same way they do on the Go path:
   round meter's). exo settles that single run at a turn boundary once its cumulative input+output
   tokens would exceed `T`, reporting `MaxTokensBudget` (→ ARTEX `max_turns`, a clean self-stop) with
   its facts already written. `0` / unlimited omits the flag. This caps one run from within; the
-  fed-back usage then caps the task across runs.
+  live usage then caps the task across concurrent runs.
+- **Planner round rules.** A planner round run on exo gets the Go planner's budget hooks: in a forced
+  wrap-up round `add_intent`, goal/constraint/scope changes and probing tools are refused; once the
+  round's budget is spent only `prove_goal`, `goal_met` and finding write-back pass. Its failed tool
+  calls feed the next round's planning-progress feedback, as the Go planner's do.
 
 ## exo side
 

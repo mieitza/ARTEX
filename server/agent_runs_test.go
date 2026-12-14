@@ -518,7 +518,7 @@ func TestAgentRunExoRuntime(t *testing.T) {
 	cfgPath := argv[5]
 	wantPrefix := []string{"-p", "", "--workflow", "pentest", "--mcp-config", cfgPath,
 		"--disallowed-tools", "Bash,Read,Write,Edit,MultiEdit,LS,Glob,Grep,WebFetch,WebSearch,sleep", "--allowed-tools", "mcp__artex__*",
-		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "json"}
+		"--permission-mode", "dont-ask", "--no-memory", "--output-format", "stream-json"}
 	for i, w := range wantPrefix {
 		if i == 1 {
 			if !strings.Contains(argv[1], "Grab the SSH banner") || !strings.Contains(argv[1], fmt.Sprintf("Intent id: %d", intentID)) {
