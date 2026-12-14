@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -313,6 +314,29 @@ func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
 // agents that own scope definition keep it either way — in lockstep with
 // insertAssets' auto-scope hook, which also runs regardless of the switch.
 var coverageOnlyTools = map[string]bool{"list_untested_assets": true, "record_coverage": true}
+
+// graphToolNames names every domain tool: the tools that read or write the
+// task graph rather than act on the target. Evidence matching treats their
+// results as able to echo what an earlier record_fact or report_finding was
+// given.
+var (
+	graphToolNamesOnce sync.Once
+	graphToolNamesSet  map[string]bool
+)
+
+func graphToolNames() map[string]bool {
+	graphToolNamesOnce.Do(func() {
+		names := map[string]bool{}
+		for _, tool := range NewToolSet(nil, "").AllDomainTools() {
+			names[tool.Name()] = true
+		}
+		for name := range coverageOnlyTools {
+			names[name] = true
+		}
+		graphToolNamesSet = names
+	})
+	return graphToolNamesSet
+}
 
 // DropCoverageTools returns tools with the coverage-only ones removed when this
 // task has the feature disabled; otherwise it returns tools unchanged.
@@ -2088,12 +2112,17 @@ func (t *ToolSet) factProvenance(source, evidence string, intent int64) (status 
 		if !fits {
 			return factProvenanceUnverified, 0, fmt.Sprintf("evidence has more than %d lines; quote only the few output lines that prove the fact, each exactly as the tool printed it", factEvidenceMaxLines)
 		}
-		id, _, ok, echoed, incomplete, err := t.ts.ToolResultActivityContainingEvidence(intent, lines, quoted)
+		m, err := t.ts.ToolResultActivityContainingEvidence(intent, db.EvidenceLookup{Lines: lines, Quoted: quoted, GraphTools: graphToolNames()})
 		if err != nil {
 			return factProvenanceUnverified, 0, "the recorded tool activity could not be read, so the evidence is unverified"
 		}
+		id, ok, echoed, incomplete := m.ID, m.OK, m.Echoed, m.Incomplete
 		if echoed {
-			return factProvenanceUnverified, 0, "the quoted tool output also appears in the input of an earlier tool call of this task (a heredoc, echo, printf, or a file written and read back), and text written into a tool's input is not an observation; quote output the tool produced, not text it was given"
+			named := ""
+			if m.EchoedText != "" {
+				named = fmt.Sprintf(" (%q)", capRunes(m.EchoedText, 120))
+			}
+			return factProvenanceUnverified, 0, "the quoted tool output" + named + " also appears in the input of an earlier tool call of this task (a heredoc, echo, printf, a grep pattern, or a file written and read back), and text written into a tool's input is not an observation; quote output the tool produced, not text it was given, and leave out lines such as status lines or banners that your own commands also contain"
 		}
 		if incomplete {
 			return factProvenanceUnverified, 0, "a line of the evidence is not in the recorded tool_result that holds the rest: every evidence line must quote that one tool output verbatim (a line under 12 characters must be a whole output line); put the command and any commentary in detail, not in evidence"
