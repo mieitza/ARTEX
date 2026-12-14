@@ -1892,89 +1892,163 @@ ORDER BY id DESC LIMIT 1`, s.expID, nodeID, lines).Scan(&id, &createdAt)
 // examines, newest first.
 const evidenceMaxToolResults = 20
 
+// evidenceMaxCandidates bounds the tool_result rows one evidence lookup reads
+// from the database before matching them in Go, newest first. A row is a
+// candidate when it holds an evidence line verbatim or the anchor of one of
+// its pieces (evidenceAnchor), so a reflowed quote still finds its result.
+const evidenceMaxCandidates = 100
+
 // evidenceMaxToolInputs bounds the earlier tool_use rows one evidence lookup
 // reads to check that the quoted lines were not the agent's own input. A
 // lookup with more candidate rows refuses every result.
 const evidenceMaxToolInputs = 500
 
+// evidenceReportTools are the graph tools an agent reports evidence with.
+// Their input goes to the graph and nowhere else, so a tool that cannot read
+// the graph (a shell, an HTTP client) cannot echo it back. A model that
+// retries a refused fact quotes the same output lines again; without this
+// exemption its first attempt made every later run of the command an "echo".
+var evidenceReportTools = map[string]bool{
+	"record_fact": true, "report_finding": true, "update_finding_report": true,
+	"prove_goal": true, "goal_met": true, "bind_finding_traffic": true, "record_capability": true,
+}
+
+// EvidenceLookup is what ToolResultActivityContainingEvidence looks for.
+type EvidenceLookup struct {
+	// Lines are the substantive evidence lines that select candidate results.
+	Lines []string
+	// Quoted are all evidence lines; the chosen result must hold every one.
+	Quoted []string
+	// GraphTools names the tools that read or write the task graph. The input
+	// of an evidence report tool is an echo source only for their results.
+	GraphTools map[string]bool
+}
+
+// EvidenceMatch is the outcome of ToolResultActivityContainingEvidence.
+type EvidenceMatch struct {
+	ID        int64
+	CreatedAt time.Time
+	OK        bool
+	// Echoed is true when a result contained a line but every such result was
+	// refused because the text was in an earlier tool input; EchoedText is
+	// that text, to name in the refusal.
+	Echoed     bool
+	EchoedText string
+	// Incomplete is true when no result qualified and one that was not
+	// refused as an echo lacked a quoted line.
+	Incomplete bool
+}
+
 // ToolResultActivityContainingEvidence returns the newest tool_result activity
-// recorded for nodeID in THIS exploration whose summary or detail contains one
-// of the given verbatim evidence lines, provided that none of the lines it
-// contains occurs in the input of a tool call of this exploration recorded
-// before it (its own call, with the same tool_use_id, included). Text the
-// agent wrote into a tool's input (a heredoc, echo, printf, or a file written
-// by one call and read back by another) is not an observation. echoed is true
-// when a result contained a line but every such result was refused that way.
+// recorded for nodeID in THIS exploration whose summary or detail holds one
+// of the given evidence lines (whole or reflowed, see evidence_match.go),
+// provided that none of the text it matched occurs in the input of a tool
+// call of this exploration recorded before it (its own call, with the same
+// tool_use_id, included). Text the agent wrote into a tool's input (a
+// heredoc, echo, printf, or a file written by one call and read back by
+// another) is not an observation. The input of an evidence report tool
+// (evidenceReportTools) counts only against results of graph tools.
 // Restricting to kind='tool_result' ensures assistant prose or thinking rows
 // cannot corroborate tool_output facts.
 //
 // The result returned must also hold every quoted line of the evidence
 // (EvidenceLinesIn), so free text cannot ride along with one real output line:
-// all of them in that one result, the one recorded as provenance. incomplete
-// is true when no result qualified and one that was not refused as an echo
-// lacked a quoted line.
-func (s *ExplorationStore) ToolResultActivityContainingEvidence(nodeID int64, lines, quoted []string) (id int64, createdAt time.Time, ok, echoed, incomplete bool, err error) {
+// all of them in that one result, the one recorded as provenance.
+func (s *ExplorationStore) ToolResultActivityContainingEvidence(nodeID int64, q EvidenceLookup) (m EvidenceMatch, err error) {
+	lines, quoted := q.Lines, q.Quoted
 	if nodeID <= 0 || len(lines) == 0 {
-		return 0, time.Time{}, false, false, false, nil
+		return EvidenceMatch{}, nil
+	}
+	anchors := append([]string(nil), lines...)
+	for _, line := range lines {
+		if a := evidenceAnchor(line); a != "" {
+			anchors = append(anchors, a)
+		}
+		if pieces, cut := evidencePieces(line); cut {
+			for _, p := range pieces {
+				if a := evidenceAnchor(p); a != "" {
+					anchors = append(anchors, a)
+				}
+			}
+		}
 	}
 	type result struct {
 		id        int64
 		createdAt time.Time
-		matched   []string
+		tool      string
+		detail    *evidenceText
+		summary   *evidenceText
+		matched   []echoProbe
 	}
-	rows, err := s.db.Query(`SELECT id, created_at,
-       array_to_string(ARRAY(SELECT line FROM unnest($3::text[]) AS line
-                             WHERE strpos(COALESCE(a.detail,''), line) > 0
-                                OR strpos(COALESCE(a.summary,''), line) > 0), E'\n')
+	rows, err := s.db.Query(`SELECT id, created_at, COALESCE(tool,''), COALESCE(detail,''), COALESCE(summary,'')
 FROM activity a
 WHERE exploration_id=$1 AND node_id=$2 AND kind='tool_result'
-  AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS line
-              WHERE strpos(COALESCE(a.detail,''), line) > 0
-                 OR strpos(COALESCE(a.summary,''), line) > 0)
-ORDER BY id DESC LIMIT $4`, s.expID, nodeID, lines, evidenceMaxToolResults)
+  AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS anchor
+              WHERE strpos(COALESCE(a.detail,''), anchor) > 0
+                 OR strpos(COALESCE(a.summary,''), anchor) > 0)
+ORDER BY id DESC LIMIT $4`, s.expID, nodeID, anchors, evidenceMaxCandidates)
 	if err != nil {
-		return 0, time.Time{}, false, false, false, err
+		return EvidenceMatch{}, err
 	}
 	var results []result
+	var probes []echoProbe
 	for rows.Next() {
 		var r result
-		var matched string
-		if err := rows.Scan(&r.id, &r.createdAt, &matched); err != nil {
+		var detail, summary string
+		if err := rows.Scan(&r.id, &r.createdAt, &r.tool, &detail, &summary); err != nil {
 			rows.Close()
-			return 0, time.Time{}, false, false, false, err
+			return EvidenceMatch{}, err
 		}
-		r.matched = strings.Split(matched, "\n")
+		if len(results) == evidenceMaxToolResults {
+			continue
+		}
+		r.detail, r.summary = newEvidenceText(detail), newEvidenceText(summary)
+		for _, line := range lines {
+			used, hit := r.detail.matchLine(line)
+			if !hit {
+				used, hit = r.summary.matchLine(line)
+			}
+			if hit {
+				r.matched = append(r.matched, used...)
+			}
+		}
+		if len(r.matched) == 0 {
+			continue
+		}
+		probes = append(probes, r.matched...)
 		results = append(results, r)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
-		return 0, time.Time{}, false, false, false, err
+		return EvidenceMatch{}, err
 	}
 	if len(results) == 0 {
-		return 0, time.Time{}, false, false, false, nil
+		return EvidenceMatch{}, nil
 	}
-	inputs, complete, err := s.toolInputsQuoting(results[0].id, lines)
+	inputs, complete, err := s.toolInputsQuoting(results[0].id, probes)
 	if err != nil {
-		return 0, time.Time{}, false, false, false, err
+		return EvidenceMatch{}, err
 	}
 	if !complete {
-		return 0, time.Time{}, false, true, false, nil
+		return EvidenceMatch{Echoed: true}, nil
 	}
 	for _, r := range results {
-		if linesInToolInputs(r.matched, inputs, r.id) {
-			echoed = true
+		if text, hit := probeInToolInputs(r.matched, inputs, r.id, q.GraphTools[r.tool]); hit {
+			m.Echoed = true
+			if m.EchoedText == "" {
+				m.EchoedText = text
+			}
 			continue
 		}
-		holds, err := s.ToolResultContainsQuotedLines(r.id, quoted)
-		if err != nil {
-			return 0, time.Time{}, false, false, false, err
+		if evidenceLinesInText(r.detail, quoted) || evidenceLinesInText(r.summary, quoted) {
+			return EvidenceMatch{ID: r.id, CreatedAt: r.createdAt, OK: true}, nil
 		}
-		if holds {
-			return r.id, r.createdAt, true, false, false, nil
-		}
-		incomplete = true
+		m.Incomplete = true
 	}
-	return 0, time.Time{}, false, echoed && !incomplete, incomplete, nil
+	if m.Incomplete {
+		m.Echoed, m.EchoedText = false, ""
+	}
+	return m, nil
 }
 
 // evidenceWholeLineRunes is the length below which a quoted evidence line must
@@ -1984,28 +2058,19 @@ const evidenceWholeLineRunes = 12
 // EvidenceLinesIn reports whether output holds every quoted line. A line is
 // compared without its leading and trailing whitespace, and a blank line is
 // skipped. A line of evidenceWholeLineRunes runes or more may be any part of
-// the output; a shorter line ("ok", "}") must equal a whole output line, also
-// trimmed, so a short fragment cannot be found inside a longer word.
+// the output, compared with runs of whitespace collapsed to one space; a
+// shorter line ("ok", "}") must equal a whole output line, also trimmed, so a
+// short fragment cannot be found inside a longer word. A line the output does
+// not hold as written still matches when cutting it at its joiners (" | ",
+// a literal backslash-n, and the like) leaves pieces that each match under
+// the same rules: some models merge several output lines into one.
 func EvidenceLinesIn(output string, quoted []string) bool {
-	var whole map[string]bool
+	return evidenceLinesInText(newEvidenceText(output), quoted)
+}
+
+func evidenceLinesInText(out *evidenceText, quoted []string) bool {
 	for _, q := range quoted {
-		q = strings.TrimSpace(q)
-		if q == "" {
-			continue
-		}
-		if len([]rune(q)) >= evidenceWholeLineRunes {
-			if !strings.Contains(output, q) {
-				return false
-			}
-			continue
-		}
-		if whole == nil {
-			whole = map[string]bool{}
-			for line := range strings.SplitSeq(output, "\n") {
-				whole[strings.TrimSpace(line)] = true
-			}
-		}
-		if !whole[q] {
+		if _, ok := out.matchLine(q); !ok {
 			return false
 		}
 	}
@@ -2031,21 +2096,23 @@ WHERE exploration_id=$1 AND id=$2 AND kind='tool_result'`, s.expID, activityID).
 // toolInput is the text of a recorded tool call's input.
 type toolInput struct {
 	id   int64
+	tool string
 	text string
 }
 
 // toolInputsQuoting returns the tool_use rows of this exploration recorded
-// before activity beforeID that may contain one of lines: the SQL filter keeps
-// a row that holds the longest run of each line's characters that JSON never
-// escapes, so it cannot drop a row whose decoded input holds the line. Each
-// row's text is its decoded JSON strings and its input as written. complete
-// is false when more than evidenceMaxToolInputs rows qualify.
-func (s *ExplorationStore) toolInputsQuoting(beforeID int64, lines []string) (inputs []toolInput, complete bool, err error) {
-	anchors := make([]string, len(lines))
-	for i, line := range lines {
-		anchors[i] = jsonSafeRun(line)
+// before activity beforeID that may contain the text of one of probes: the SQL
+// filter keeps a row that holds a probe's anchor, a run of its characters
+// that JSON never escapes, so it cannot drop a row whose decoded input holds
+// the text. Each row's text is its decoded JSON strings and its input as
+// written. complete is false when more than evidenceMaxToolInputs rows
+// qualify.
+func (s *ExplorationStore) toolInputsQuoting(beforeID int64, probes []echoProbe) (inputs []toolInput, complete bool, err error) {
+	anchors := make([]string, len(probes))
+	for i, p := range probes {
+		anchors[i] = p.anchor
 	}
-	rows, err := s.db.Query(`SELECT id, COALESCE(detail,'') FROM activity a
+	rows, err := s.db.Query(`SELECT id, COALESCE(tool,''), COALESCE(detail,'') FROM activity a
 WHERE exploration_id=$1 AND kind='tool_use' AND id < $2
   AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS anchor WHERE strpos(COALESCE(a.detail,''), anchor) > 0)
 ORDER BY id DESC LIMIT $4`, s.expID, beforeID, anchors, evidenceMaxToolInputs+1)
@@ -2056,7 +2123,7 @@ ORDER BY id DESC LIMIT $4`, s.expID, beforeID, anchors, evidenceMaxToolInputs+1)
 	for rows.Next() {
 		var in toolInput
 		var detail string
-		if err := rows.Scan(&in.id, &detail); err != nil {
+		if err := rows.Scan(&in.id, &in.tool, &detail); err != nil {
 			return nil, false, err
 		}
 		in.text = detail + "\n" + jsonStrings(detail)
@@ -2071,20 +2138,23 @@ ORDER BY id DESC LIMIT $4`, s.expID, beforeID, anchors, evidenceMaxToolInputs+1)
 	return inputs, true, nil
 }
 
-// linesInToolInputs reports whether one of lines occurs in a tool input
-// recorded before activity beforeID.
-func linesInToolInputs(lines []string, inputs []toolInput, beforeID int64) bool {
+// probeInToolInputs returns the text of the first probe that occurs, verbatim
+// or with whitespace collapsed, in a tool input recorded before activity
+// beforeID. The input of an evidence report tool counts only when the result
+// came from a graph tool (graphResult), the one kind of tool that can read
+// that input back.
+func probeInToolInputs(probes []echoProbe, inputs []toolInput, beforeID int64, graphResult bool) (string, bool) {
 	for _, in := range inputs {
-		if in.id >= beforeID {
+		if in.id >= beforeID || (evidenceReportTools[in.tool] && !graphResult) {
 			continue
 		}
-		for _, line := range lines {
-			if line != "" && strings.Contains(in.text, line) {
-				return true
+		for _, p := range probes {
+			if holdsProbe(in.text, p) {
+				return p.text, true
 			}
 		}
 	}
-	return false
+	return "", false
 }
 
 // jsonSafeRun returns the longest run of s made of printable ASCII that no JSON
